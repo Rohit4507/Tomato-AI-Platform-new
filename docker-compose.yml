@@ -10,8 +10,15 @@ services:
       SERVICE_ROLE: all
       ENABLE_EVAL_HOOKS: "true"
       TOMATO_MOCK_PROVIDER: "true"
-      # GROQ_API_KEY: ${GROQ_API_KEY:-}
-      # GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      # Provider keys + admin token come from the project .env file
+      # (docker compose reads .env automatically for ${VAR} substitution).
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token}
+      # In-network service URLs (default unless .env overrides):
+      DATABASE_URL: postgresql://tomato:tomato-dev-only@postgres:5432/tomato
+      REDIS_URL: redis://redis:6379/0
     depends_on:
       - postgres
       - redis
@@ -23,7 +30,7 @@ services:
       POSTGRES_USER: tomato
       POSTGRES_PASSWORD: tomato-dev-only
     ports:
-      - "5432:5432"
+      - "5433:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
 
@@ -34,3 +41,4 @@ services:
 
 volumes:
   pgdata:
+

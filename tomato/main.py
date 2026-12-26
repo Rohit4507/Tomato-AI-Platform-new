@@ -457,8 +457,14 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                 "traces": pipeline.stats()}
 
     @app.get("/")
-    async def root():
+    async def root(request: Request):
+        # Browsers (Accept: text/html) get the dashboard directly at "/",
+        # so opening the preview/root URL shows the UI without typing a path.
+        # API clients (curl, health checks) still get the JSON identity.
+        if "text/html" in request.headers.get("accept", "") and _ui_html:
+            return HTMLResponse(_ui_html)
         return {"service": "tomato-ai-platform", "phase": 6,
+                "dashboard": "/admin-ui",
                 "docs": "/docs/IMPLEMENTATION_PLAN.md", "openapi": "/docs"}
 
     # ---------------------------------------------------------------- models
