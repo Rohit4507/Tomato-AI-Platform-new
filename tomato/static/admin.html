@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tomato AI Platform — Admin</title>
+<style>
+  :root { --bg:#0f1419; --card:#1a222c; --line:#2a3644; --txt:#e6edf3; --dim:#8b9bb0;
+          --acc:#e8442e; --ok:#3fb96f; --warn:#e0a83c; --bad:#e5534b; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+         background:var(--bg); color:var(--txt); }
+  header { display:flex; align-items:center; gap:14px; padding:10px 18px;
+           border-bottom:1px solid var(--line); background:#131a22; flex-wrap:wrap; }
+  .logo { font-weight:700; font-size:17px; } .logo b { color:var(--acc); }
+  .spacer { flex:1; }
+  input, select, textarea { background:#0d1319; color:var(--txt); border:1px solid var(--line);
+    border-radius:6px; padding:7px 9px; font-size:13px; }
+  button { background:var(--acc); color:#fff; border:0; border-radius:6px; padding:7px 13px;
+    font-size:13px; cursor:pointer; font-weight:600; }
+  button.secondary { background:#26313e; } button.ghost { background:transparent; color:var(--dim);
+    border:1px solid var(--line); }
+  button:hover { filter:brightness(1.15); }
+  nav.tabs { display:flex; gap:4px; padding:8px 18px 0; border-bottom:1px solid var(--line); flex-wrap:wrap;}
+  nav.tabs button { background:transparent; color:var(--dim); border-radius:6px 6px 0 0; padding:8px 14px; }
+  nav.tabs button.active { background:var(--card); color:var(--txt); box-shadow:inset 0 -2px 0 var(--acc); }
+  main { padding:18px; max-width:1240px; margin:0 auto; }
+  .page { display:none; } .page.active { display:block; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:12px; margin-bottom:16px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; padding:14px; }
+  .card .k { color:var(--dim); font-size:12px; text-transform:uppercase; letter-spacing:.04em; }
+  .card .v { font-size:24px; font-weight:700; margin-top:4px; }
+  .card .s { color:var(--dim); font-size:12px; margin-top:2px; }
+  table { width:100%; border-collapse:collapse; background:var(--card);
+    border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  th, td { padding:8px 10px; text-align:left; font-size:13px; border-bottom:1px solid var(--line); }
+  th { color:var(--dim); font-weight:600; font-size:12px; text-transform:uppercase; }
+  tr:last-child td { border-bottom:0; }
+  .pill { padding:1px 7px; border-radius:9px; font-size:11px; font-weight:700; }
+  .ok { background:#123524; color:var(--ok); } .bad { background:#3a1714; color:var(--bad); }
+  .warn { background:#33270e; color:var(--warn); } .dim { color:var(--dim); }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:12px; }
+  h3 { margin:18px 0 8px; font-size:15px; }
+  pre { background:#0d1319; border:1px solid var(--line); border-radius:8px; padding:12px;
+    overflow:auto; font-size:12px; max-height:420px; }
+  .mono { font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12px; }
+  #status { color:var(--warn); font-size:13px; min-height:18px; margin-bottom:8px; }
+  .modal { position:fixed; inset:0; background:rgba(0,0,0,.6); display:none;
+    align-items:center; justify-content:center; z-index:10; }
+  .modal.open { display:flex; }
+  .modal .box { background:var(--card); border:1px solid var(--line); border-radius:12px;
+    padding:18px; width:min(820px,92vw); max-height:86vh; overflow:auto; }
+  .barwrap { height:9px; background:#0d1319; border-radius:5px; overflow:hidden; min-width:90px; }
+  .bar { height:100%; background:var(--acc); }
+  label { font-size:12px; color:var(--dim); }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">🍅 <b>Tomato</b> AI Platform</div>
+  <span class="dim" style="font-size:13px">internal LLM gateway — admin</span>
+  <div class="spacer"></div>
+  <label>admin token <input id="adminToken" type="password" placeholder="dev-admin-token" size="18"></label>
+  <label>team key <input id="teamKey" type="password" placeholder="tmt_… (agent tab)" size="22"></label>
+</header>
+<nav class="tabs" id="tabs">
+  <button data-page="overview" class="active">Overview</button>
+  <button data-page="traces">Traces</button>
+  <button data-page="teams">Teams</button>
+  <button data-page="prompts">Prompts</button>
+  <button data-page="evals">Evals</button>
+  <button data-page="agent">Agent</button>
+</nav>
+<main>
+  <div id="status"></div>
+
+  <section class="page active" id="page-overview">
+    <div class="row"><button id="ovRefresh">↻ Refresh</button>
+      <label>window
+        <select id="ovWindow"><option value="3600">1h</option><option value="86400" selected>24h</option>
+        <option value="604800">7d</option><option value="0">all time</option></select></label>
+      <span class="dim" id="ovWhen"></span></div>
+    <div class="cards" id="ovCards"></div>
+    <h3>Spend by team (₹)</h3>
+    <table><thead><tr><th>Team</th><th>Requests</th><th>Errors</th><th>Tokens</th><th>Spend ₹</th><th style="width:26%">share</th></tr></thead>
+    <tbody id="ovTeams"></tbody></table>
+    <h3>By provider</h3>
+    <table><thead><tr><th>Provider</th><th>Requests</th><th>Error rate</th><th>Avg latency</th><th>p95</th><th>Spend ₹</th></tr></thead>
+    <tbody id="ovProv"></tbody></table>
+  </section>
+
+  <section class="page" id="page-traces">
+    <div class="row">
+      <input id="trTeam" placeholder="team_id filter" size="22">
+      <select id="trStatus"><option value="">any status</option><option>200</option><option>400</option><option>429</option><option>502</option><option>503</option></select>
+      <button id="trRefresh">↻ Load traces</button><span class="dim">click a row for detail</span>
+    </div>
+    <table><thead><tr><th>Time</th><th>Request</th><th>Team</th><th>Provider / model</th><th>Tokens</th><th>₹</th><th>Latency</th><th>Cache</th><th>Status</th></tr></thead>
+    <tbody id="trBody"></tbody></table>
+  </section>
+
+  <section class="page" id="page-teams">
+    <div class="row">
+      <input id="newName" placeholder="team name" size="16">
+      <input id="newRpm" type="number" value="60" style="width:80px" title="rpm">
+      <input id="newBudget" type="number" step="0.01" placeholder="budget ₹ (optional)" style="width:150px">
+      <select id="newPolicy"><option>cheapest</option><option>fastest</option><option>best_quality</option></select>
+      <button id="teamCreate">Create team</button>
+    </div>
+    <div id="newKey"></div>
+    <table><thead><tr><th>Name</th><th>ID</th><th>RPM</th><th>Budget ₹</th><th>Policy</th><th>Shadow</th><th>A/B</th><th>Key</th><th>Actions</th></tr></thead>
+    <tbody id="teamBody"></tbody></table>
+  </section>
+
+  <section class="page" id="page-prompts">
+    <div class="row">
+      <input id="prId" placeholder="prompt id (slug)" size="20">
+      <input id="prTemplate" placeholder="template with {{variables}}" size="46">
+      <button id="prCreate">Create version</button>
+      <button class="secondary" id="prRefresh">↻ Refresh</button>
+    </div>
+    <div id="prList"></div>
+  </section>
+
+  <section class="page" id="page-evals">
+    <div class="row">
+      <select id="evDataset"></select>
+      <input id="evPrompts" placeholder="prompts: refund-triage@1, refund-triage@2" size="42">
+      <input id="evModels" placeholder="models: mock-1" size="24">
+      <label><input type="checkbox" id="evSync" checked> sync</label>
+      <button id="evRun">Run eval</button>
+    </div>
+    <div id="evOut"></div>
+  </section>
+
+  <section class="page" id="page-agent">
+    <p class="dim" style="max-width:760px">Reference refund agent (M8). Uses the team key above.
+      Try: <span class="mono">refund for order TMT-1001</span> (issued) ·
+      <span class="mono">TMT-1002</span> (escalated, ₹12,500) ·
+      <span class="mono">TMT-1003</span> (rejected).</p>
+    <div class="row">
+      <input id="agMsg" placeholder="customer message…" size="56">
+      <input id="agChaos" placeholder="chaos e.g. fail-provider=mock (optional)" size="34">
+      <button id="agSend">Send</button>
+    </div>
+    <div id="agOut"></div>
+  </section>
+</main>
+
+<div class="modal" id="modal"><div class="box">
+  <div class="row"><b id="modalTitle">Detail</b><div class="spacer"></div>
+  <button class="ghost" id="modalClose">✕ close</button></div>
+  <pre id="modalBody"></pre>
+</div></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const token = () => $("adminToken").value.trim();
+const inr = micro => "₹" + (Number(micro||0)/1e6).toFixed(4);
+function setStatus(msg, bad) { const el = $("status"); el.textContent = msg || ""; el.style.color = bad ? "var(--bad)" : "var(--warn)"; }
+async function api(path, opts={}) {
+  const headers = Object.assign({"Content-Type":"application/json"}, opts.headers||{});
+  if (token()) headers["Authorization"] = "Bearer " + token();
+  const r = await fetch(path, Object.assign({}, opts, {headers}));
+  const text = await r.text();
+  let data; try { data = JSON.parse(text); } catch { data = {raw: text}; }
+  if (!r.ok) throw new Error((data.error && data.error.message) || ("HTTP " + r.status));
+  return data;
+}
+function showModal(title, obj) { $("modalTitle").textContent = title; $("modalBody").textContent = JSON.stringify(obj, null, 2); $("modal").classList.add("open"); }
+$("modalClose").onclick = () => $("modal").classList.remove("open");
+$("modal").onclick = e => { if (e.target.id === "modal") $("modal").classList.remove("open"); };
+for (const key of ["adminToken","teamKey"]) {
+  const el = $(key); el.value = localStorage.getItem(key) || "";
+  el.addEventListener("change", () => localStorage.setItem(key, el.value.trim()));
+}
+document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("#tabs button").forEach(x => x.classList.remove("active"));
+  document.querySelectorAll(".page").forEach(x => x.classList.remove("active"));
+  b.classList.add("active"); $("page-" + b.dataset.page).classList.add("active");
+  ({overview:loadOverview, traces:loadTraces, teams:loadTeams, prompts:loadPrompts, evals:loadDatasets}[b.dataset.page]||(()=>{}))();
+});
+const pill = (txt, cls) => `<span class="pill ${cls}">${esc(txt)}</span>`;
+
+/* ---------------- Overview ---------------- */
+async function loadOverview() {
+  try {
+    const w = $("ovWindow").value;
+    const d = await api("/admin/metrics/overview?window_s=" + w);
+    const errCls = d.error_rate > 0.05 ? "bad" : (d.error_rate > 0 ? "warn" : "ok");
+    $("ovCards").innerHTML = [
+      ["Requests", d.requests, ""],
+      ["Error rate", (d.error_rate*100).toFixed(1) + "%", d.errors + " errors"],
+      ["Latency p50 / p95", (d.latency_ms.p50 ?? "—") + " / " + (d.latency_ms.p95 ?? "—") + " ms", "avg " + d.latency_ms.avg + " ms"],
+      ["Gateway overhead p95", (d.overhead_ms.p95 ?? "—") + " ms", "provider time excluded"],
+      ["Spend", inr(d.total_cost_micro_inr), d.total_tokens + " tokens"],
+      ["Cache hit rate", (d.cache.hit_rate*100).toFixed(1) + "%", d.cache.hits_exact + " exact · " + d.cache.hit_semantic + " semantic"],
+      ["Fallbacks", d.fallbacks, ""],
+    ].map(([k,v,s]) => `<div class="card"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div><div class="s">${esc(s)}</div></div>`).join("");
+    $("ovWhen").textContent = "generated " + new Date(d.generated_at*1000).toLocaleTimeString() + " · window " + (w==="0"?"all":w+"s");
+    const top = d.by_team[0] ? d.by_team[0].total_cost_micro_inr : 0;
+    $("ovTeams").innerHTML = d.by_team.length ? d.by_team.map(g =>
+      `<tr><td class="mono">${esc(g.team_id)}</td><td>${g.requests}</td><td>${g.errors}</td><td>${g.total_tokens}</td><td>${inr(g.total_cost_micro_inr)}</td>
+       <td><div class="barwrap"><div class="bar" style="width:${top?Math.round(g.total_cost_micro_inr/top*100):0}%"></div></div></td></tr>`).join("")
+      : `<tr><td colspan="6" class="dim">no traces yet — send some chat/agent traffic</td></tr>`;
+    $("ovProv").innerHTML = d.by_provider.map(g =>
+      `<tr><td>${esc(g.provider)}</td><td>${g.requests}</td><td>${(g.error_rate*100).toFixed(1)}%</td><td>${g.avg_latency_ms} ms</td><td>${g.p95_latency_ms ?? "—"} ms</td><td>${inr(g.total_cost_micro_inr)}</td></tr>`).join("");
+    setStatus("");
+  } catch (e) { setStatus("overview: " + e.message, true); }
+}
+$("ovRefresh").onclick = loadOverview; $("ovWindow").onchange = loadOverview;
+
+/* ---------------- Traces ---------------- */
+async function loadTraces() {
+  try {
+    const qs = new URLSearchParams({limit: "80"});
+    if ($("trTeam").value.trim()) qs.set("team_id", $("trTeam").value.trim());
+    if ($("trStatus").value) qs.set("status", $("trStatus").value);
+    const d = await api("/admin/traces?" + qs);
+    $("trBody").innerHTML = d.traces.map(t => {
+      const st = t.status >= 400 ? "bad" : "ok";
+      return `<tr data-rid="${esc(t.request_id)}" style="cursor:pointer">
+        <td class="mono">${new Date(t.ts*1000).toLocaleTimeString()}</td>
+        <td class="mono">${esc(t.request_id)}</td><td class="mono">${esc(t.team_id)}</td>
+        <td>${esc(t.provider||"—")} · ${esc(t.model||"—")}${t.ab_bucket ? " · AB-"+esc(t.ab_bucket) : ""}</td>
+        <td>${t.total_tokens}</td><td>${inr(t.cost_micro_inr)}</td><td>${t.latency_ms} ms</td>
+        <td>${esc(t.cache_status)}</td><td>${pill(t.status, st)}</td></tr>`;
+    }).join("") || `<tr><td colspan="9" class="dim">no traces match</td></tr>`;
+    document.querySelectorAll("#trBody tr[data-rid]").forEach(tr => tr.onclick = async () => {
+      try { const d2 = await api("/admin/traces/" + tr.dataset.rid); showModal(tr.dataset.rid, d2.trace); }
+      catch (e) { setStatus(e.message, true); }
+    });
+    setStatus("");
+  } catch (e) { setStatus("traces: " + e.message, true); }
+}
+$("trRefresh").onclick = loadTraces;
+
+/* ---------------- Teams ---------------- */
+async function loadTeams() {
+  try {
+    const d = await api("/admin/teams");
+    $("teamBody").innerHTML = d.teams.map(t => `<tr>
+      <td>${esc(t.name)}</td><td class="mono">${esc(t.id)}</td><td>${t.rpm}</td>
+      <td>${t.budget_inr == null ? "—" : "₹" + t.budget_inr}</td>
+      <td><select data-pol="${esc(t.id)}">${["cheapest","fastest","best_quality"].map(p =>
+        `<option ${p===t.policy?"selected":""}>${p}</option>`).join("")}</select></td>
+      <td class="mono">${esc(t.shadow_model||"—")}</td>
+      <td>${t.ab_model ? esc(t.ab_model) + " @ " + t.ab_percent + "%" : "—"}</td>
+      <td class="mono">${esc(t.api_key_prefix||"")}</td>
+      <td><button class="secondary" data-rot="${esc(t.id)}">Rotate key</button>
+          <button class="ghost" data-rev="${esc(t.id)}">Revoke</button></td></tr>`).join("");
+    document.querySelectorAll("[data-pol]").forEach(sel => sel.onchange = async () => {
+      try { await api("/admin/teams/" + sel.dataset.pol, {method:"PATCH", body: JSON.stringify({policy: sel.value})}); setStatus("policy updated"); }
+      catch (e) { setStatus(e.message, true); }
+    });
+    document.querySelectorAll("[data-rot]").forEach(b => b.onclick = async () => {
+      try { const r = await api("/admin/teams/" + b.dataset.rot + "/keys", {method:"POST", body:"{}"});
+        $("newKey").innerHTML = `<div class="card" style="border-color:var(--warn)"><b>New key (shown once):</b> <span class="mono">${esc(r.api_key)}</span></div>`;
+        loadTeams(); } catch (e) { setStatus(e.message, true); }
+    });
+    document.querySelectorAll("[data-rev]").forEach(b => b.onclick = async () => {
+      try { await api("/admin/teams/" + b.dataset.rev + "/revoke", {method:"POST", body:"{}"}); loadTeams(); }
+      catch (e) { setStatus(e.message, true); }
+    });
+    setStatus("");
+  } catch (e) { setStatus("teams: " + e.message, true); }
+}
+$("teamCreate").onclick = async () => {
+  try {
+    const body = {name: $("newName").value.trim() || undefined,
+                  rpm: parseInt($("newRpm").value || "60", 10),
+                  policy: $("newPolicy").value};
+    const b = $("newBudget").value.trim(); if (b) body.budget_inr = parseFloat(b);
+    const r = await api("/admin/teams", {method:"POST", body: JSON.stringify(body)});
+    $("newKey").innerHTML = `<div class="card" style="border-color:var(--ok)"><b>API key (shown once):</b> <span class="mono">${esc(r.api_key)}</span></div>`;
+    loadTeams();
+  } catch (e) { setStatus(e.message, true); }
+};
+
+/* ---------------- Prompts ---------------- */
+async function loadPrompts() {
+  try {
+    const d = await api("/admin/prompts");
+    const names = Object.keys(d.prompts);
+    $("prList").innerHTML = names.length ? names.map(pid => {
+      const p = d.prompts[pid];
+      const rows = p.versions.map(v => `<tr><td class="mono">${esc(pid)}@${v.version}</td>
+        <td>${esc(v.description||"")}</td><td class="mono">${esc((v.variables||[]).join(", "))}</td>
+        <td>${v.version === p.production ? pill("production", "ok") : ""}
+        <button class="secondary" data-prom="${esc(pid)}" data-ver="${v.version}">Promote</button></td></tr>`).join("");
+      return `<h3>${esc(pid)}</h3><table><thead><tr><th>Version</th><th>Description</th><th>Variables</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+    }).join("") : `<p class="dim">no prompts yet</p>`;
+    document.querySelectorAll("[data-prom]").forEach(b => b.onclick = async () => {
+      try { await api("/admin/prompts/" + b.dataset.prom + "/promote",
+                      {method:"POST", body: JSON.stringify({version: parseInt(b.dataset.ver,10)})});
+            setStatus("promoted " + b.dataset.prom + "@" + b.dataset.ver); loadPrompts(); }
+      catch (e) { setStatus(e.message, true); }
+    });
+    setStatus("");
+  } catch (e) { setStatus("prompts: " + e.message, true); }
+}
+$("prRefresh").onclick = loadPrompts;
+$("prCreate").onclick = async () => {
+  try {
+    const r = await api("/admin/prompts", {method:"POST", body: JSON.stringify({
+      id: $("prId").value.trim(), template: $("prTemplate").value})});
+    setStatus("created " + r.prompt.id + "@" + r.prompt.version); loadPrompts();
+  } catch (e) { setStatus(e.message, true); }
+};
+
+/* ---------------- Evals ---------------- */
+async function loadDatasets() {
+  try {
+    const d = await api("/admin/eval-datasets");
+    $("evDataset").innerHTML = d.datasets.map(x => `<option value="${esc(x.name)}">${esc(x.name)} (${x.cases} cases)</option>`).join("");
+  } catch (e) { setStatus(e.message, true); }
+}
+function renderRun(run) {
+  if (!run.summary) { $("evOut").innerHTML = `<p class="dim">run ${esc(run.id)} — ${esc(run.status)}…</p>`; return; }
+  const rows = run.summary.by_prompt_model.map(g => `<tr><td class="mono">${esc(g.prompt)}</td><td>${esc(g.model)}</td>
+    <td>${g.accuracy == null ? "—" : (g.accuracy*100).toFixed(0) + "%"}</td><td>${g.errors}</td>
+    <td>${g.avg_latency_ms} ms</td><td>${g.p95_latency_ms ?? "—"} ms</td><td>${inr(g.total_cost_micro_inr)}</td></tr>`).join("");
+  $("evOut").innerHTML = `<h3>Run ${esc(run.id)} · ${esc(run.status)} · dataset ${esc(run.dataset)}</h3>
+    <table><thead><tr><th>Prompt</th><th>Model</th><th>Accuracy</th><th>Errors</th><th>Avg latency</th><th>p95</th><th>Cost</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+}
+$("evRun").onclick = async () => {
+  try {
+    const body = {dataset: $("evDataset").value,
+                  prompts: $("evPrompts").value.split(",").map(s=>s.trim()).filter(Boolean),
+                  models: $("evModels").value.split(",").map(s=>s.trim()).filter(Boolean),
+                  sync: $("evSync").checked};
+    let run = (await api("/admin/eval-runs", {method:"POST", body: JSON.stringify(body)}));
+    if (run.run) run = run.run;
+    renderRun(run);
+    if (!body.sync) {
+      const iv = setInterval(async () => {
+        try { const d = await api("/admin/eval-runs/" + run.id); const r2 = d.run || d;
+          renderRun(r2); if (r2.status !== "running") clearInterval(iv); }
+        catch (e) { clearInterval(iv); setStatus(e.message, true); }
+      }, 1000);
+    }
+  } catch (e) { setStatus(e.message, true); }
+};
+
+/* ---------------- Agent ---------------- */
+$("agSend").onclick = async () => {
+  try {
+    const key = $("teamKey").value.trim();
+    if (!key) { setStatus("agent tab needs a team key (top right)", true); return; }
+    const body = {message: $("agMsg").value.trim()};
+    const chaos = $("agChaos").value.trim(); if (chaos) body.chaos = chaos;
+    setStatus("agent running…");
+    const r = await fetch("/agent/conversations", {method:"POST",
+      headers: {"Content-Type":"application/json", "Authorization":"Bearer " + key},
+      body: JSON.stringify(body)});
+    const d = await r.json();
+    if (!r.ok) throw new Error((d.error && d.error.message) || ("HTTP " + r.status));
+    const cls = d.outcome === "refund_issued" ? "ok" : (d.outcome === "failed" ? "bad" : "warn");
+    $("agOut").innerHTML = `<div class="card"><div class="k">outcome</div>
+      <div class="v">${pill(d.outcome, cls)} <span class="mono" style="font-size:13px">${esc(d.order_id||"")}</span></div>
+      <p>${esc(d.reply)}</p>
+      <p class="dim mono">conversation ${esc(d.conversation_id)} · traces: ${esc((d.trace_request_ids||[]).join(", "))}</p>
+      <p class="dim">${esc(d.action_detail||"")}</p></div>`;
+    setStatus("");
+  } catch (e) { setStatus("agent: " + e.message, true); }
+};
+
+loadOverview();
+</script>
+</body>
+</html>

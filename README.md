@@ -1,0 +1,214 @@
+# Tomato AI Platform
+
+Internal OpenAI-compatible LLM gateway for Tomato's 40 product teams: routing, fallback,
+budgets, semantic cache, guardrails, prompt registry, evals and async tracing — proven by a
+refund-resolution agent that only talks to LLMs through this gateway.
+
+**Plan:** [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) — phases, files, acceptance gates.
+**Status:** Phase 5 (reference refund agent) implemented; Phase 6 (dashboard/load test/bonus) per plan.
+66 tests pass (`pytest -q`).
+
+## Quick start (mock provider — no keys needed)
+
+```bash
+pip install -r requirements-dev.txt
+ENABLE_EVAL_HOOKS=true uvicorn tomato.main:app --host 0.0.0.0 --port 8080
+pytest -q
+```
+
+```bash
+KEY=$(curl -s -X POST localhost:8080/api/eval/team -H 'content-type: application/json' \
+  -d '{"rpm":60,"budget_inr":100,"blocked_topics":["crypto"]}' | jq -r .api_key)
+
+# non-streaming, model auto -> team policy
+curl -s localhost:8080/v1/chat/completions -H "Authorization: Bearer $KEY" \
+  -H 'content-type: application/json' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"hello"}]}'
+
+# streaming SSE
+curl -N localhost:8080/v1/chat/completions -H "Authorization: Bearer $KEY" \
+  -d '{"model":"auto","stream":true,"stream_options":{"include_usage":true},
+       "messages":[{"role":"user","content":"hello"}]}'
+
+# chaos: mock fails for this request only (add a real key to see cross-provider fallback)
+curl -s localhost:8080/v1/chat/completions -H "Authorization: Bearer $KEY" \
+  -H 'X-Tomato-Chaos: fail-provider=mock' \
+  -d '{"model":"auto","messages":[{"role":"user","content":"hello"}]}'
+# -> 503 all_providers_failed (only provider is mock in this demo)
+```
+
+With `GROQ_API_KEY` / `GEMINI_API_KEY` / `OPENAI_API_KEY` set, real providers join routing
+and `GET /api/eval/providers` lists exactly what the chaos header accepts.
+
+## Phase 3: guardrails, cache, persistence
+
+**PII redaction (before provider, traces and logs)** — `tomato/pii.py`
+Aadhaar (Verhoeff checksum), PAN, cards (Luhn), UPI, IFSC, Indian mobiles (+91/trunk-0/spaced),
+email, Devanagari-digit numbers. Values become typed placeholders (`[[PHONE_1]]`) for the
+provider and are restored in non-streaming **and** streaming responses (split-chunk safe).
+Invalid-checksum numbers (order ids, mistyped cards) pass through untouched.
+
+**JSON-schema guardrail (M5)** — `tomato/schemas.py`
+`response_format` json_schema is validated; fences/prose are tolerated. One automatic repair
+retry (error fed back to the model), then `502 schema_validation_failed`. Malformed client
+schemas are rejected `400` before any provider call. Streaming is not schema-checked
+(cannot repair a committed stream — documented).
+
+**Semantic cache (M4)** — `tomato/cache.py`
+Exact SHA-256 then embedding recall (local FastEmbed MiniLM by default; hashed n-gram or
+OpenAI-compatible API embedder selectable). A hit requires cosine ≥ team threshold **and**
+exact entity-fingerprint match (amounts bound to currency+scale: ₹500 ≠ ₹5000 ≠ $500,
+negation words, ids, script) — paraphrases hit, wrong-amount/negated prompts never do.
+Never cached/served: tools, temperature > 0, PII-bearing or chaos requests, truncated or
+schema-failed responses. Per-team namespaces, per-team threshold/TTL, hit settles ₹0.
+Cache hits replay correctly for streaming clients. Embeddings run off-loop with a hard
+timeout (2s) — a slow embedder degrades to exact-only, never delays the hot path.
+
+**Traces + Postgres (M7 foundation)** — `tomato/traces.py`, `tomato/pgstore.py`
+Every request (200/400/429/502/503) enqueues a trace (route, provider, attempts, tokens,
+₹, latency, overhead, cache status, fallback) onto a bounded queue — `put_nowait`, drop+
+count when full, never blocks a request. A worker batches into memory or Postgres.
+With `DATABASE_URL` set, teams also live in Postgres and the gateway polls them every
+`TOMATO_CONFIG_POLL_S` (default 1s): control-plane changes land without a deploy.
+Without it, everything runs in-memory (dev/tests). `GET /api/status` shows store backend,
+cache stats and trace pipeline health.
+
+## Phase 4: control plane, prompts, evals
+
+**Admin API** (`Authorization: Bearer $ADMIN_TOKEN`, default `dev-admin-token` — change it)
+- Teams: `POST /admin/teams` (returns the key once), `GET /admin/teams[/{id}]`,
+  `PATCH /admin/teams/{id}` (rpm/budgets/blocked_topics/policy/cache_*; `budget_inr: null` clears),
+  `POST /admin/teams/{id}/keys` (rotate — old key dies instantly), `POST .../revoke`.
+  With Postgres these land via the 1s config poll on every replica; in-memory mode is instant.
+
+**Prompt registry (M6)** — `tomato/prompts.py`
+Immutable versions with `{{variable}}` templates; a `production` label points at one version.
+Requests opt in per-call: `"prompt": {"id": "refund-triage", "version": 2, "variables": {...}}`
+(version optional → production label). Rendered template becomes the system message;
+response carries `x-tomato-prompt: refund-triage@2` and the trace records id+version.
+Missing variables → `400 prompt_variables_missing`; unknown prompt → `404`.
+Promotion is a label flip — next request uses the new version, no deploy, no restart.
+Seeded on first boot (when empty): `refund-triage` v1 (production) + v2 (escalation/timeline rules).
+
+**Eval runner (M6)** — `tomato/evals.py`
+`POST /admin/eval-datasets` {name, cases:[{id, input|messages, variables, expected}]}.
+`POST /admin/eval-runs` {dataset, prompts:["refund-triage@1","refund-triage@2"],
+models:["mock-1","cap-1"], sync?:true} runs every case × prompt × model through the executor
+(single candidate per cell, no fallback) in the background and reports per prompt×model:
+accuracy (contains/equals/regex/json_schema scorers), avg+p95 latency, cost. Poll
+`GET /admin/eval-runs/{id}` for status/results. Seeded dataset: `refund-smoke`.
+
+## Phase 5: reference refund agent (M8)
+
+`POST /agent/conversations` (team Bearer key) `{message, chaos?}` → runs the agent and returns
+`{conversation_id, outcome, reply, order, trace_request_ids, turns}`. Outcomes:
+`refund_issued` | `escalated` | `rejected` | `needs_more_info` | `failed`.
+
+- The agent only talks to LLMs through this gateway (`tomato/agent.py`): in-process ASGI by
+  default, real HTTP when `TOMATO_GATEWAY_URL` is set. It runs on the seeded `refund-triage`
+  prompt (production label) with tools `lookup_order`, `issue_refund`, `escalate_to_human`.
+- Tools execute on a mock orders DB (`tomato/orders.py`, seeded TMT-1001..1004) behind
+  deterministic guardrails: refunds refuse ineligible orders and amounts over the ₹5,000
+  agent limit (→ escalate). Policy layer: not found → reject, ineligible → reject,
+  > ₹5,000 → escalate, else refund. Works with the mock LLM (policy executes the terminal
+  action) and with real LLMs (they can call the tools themselves; guardrails still apply).
+- Every gateway turn's `x-tomato-request-id` is returned in `trace_request_ids`, so a whole
+  conversation links to its traces (try chaos: `{"chaos":"fail-provider=mock"}` — with a
+  second provider the gateway falls back mid-conversation; with only mock it fails cleanly
+  and leaves the order untouched).
+- `GET /agent/conversations/{id}`, `GET /agent/orders[/{order_id}]` for inspection.
+
+Demo:
+```bash
+KEY=$(curl -s -X POST localhost:8080/api/eval/team -H 'content-type: application/json' -d '{"rpm":600}' | jq -r .api_key)
+curl -s -X POST localhost:8080/agent/conversations -H "Authorization: Bearer $KEY" \
+  -d '{"message":"I want a refund for order TMT-1001, it arrived broken"}'   # refund_issued
+curl -s -X POST localhost:8080/agent/conversations -H "Authorization: Bearer $KEY" \
+  -d '{"message":"Please refund order TMT-1002"}'                            # escalated (>₹5,000)
+curl -s -X POST localhost:8080/agent/conversations -H "Authorization: Bearer $KEY" \
+  -d '{"message":"Refund my order TMT-1003"}'                                # rejected (non-refundable)
+```
+
+## Phase 6: observability, shadow/A-B, MCP, admin UI
+
+- **Metrics + traces API** (admin token): `GET /admin/metrics/overview?window_s=86400` →
+  requests, error rate, latency/overhead percentiles (p50/p95/p99/avg), total spend/tokens,
+  fallbacks, cache hit rate, and `by_team` / `by_provider` / `by_ab_bucket` groups.
+  `GET /admin/traces?team_id=&status=&provider=&request_id=&limit=` and
+  `GET /admin/traces/{request_id}` serve the trace store (memory or Postgres, same shape).
+- **Shadow traffic (per team, `shadow_model`)**: chat responses are re-run in the background
+  against a candidate model (`asyncio` task, `TOMATO_SHADOW_TIMEOUT_S`), compared by exact
+  agreement + token-Jaccard similarity, and stored (`shadow_comparisons` table / memory).
+  `GET /admin/shadow` → per-pair agreement rate, avg similarity, shadow cost/latency. Shadow
+  never blocks or alters the client response; streaming/tool-call requests are excluded in v1.
+- **A/B routing (per team, `ab_model` + `ab_percent`)**: deterministic bucket per request
+  (hash of request id); bucket B tries the experiment model first, buckets never share cached
+  answers (route key includes the bucket), and traces/headers carry `x-tomato-ab: A|B`.
+  Set via `PATCH /admin/teams/{id}` (or eval-team create).
+- **MCP server** (`POST /mcp`, admin token): JSON-RPC subset — `initialize`, `ping`,
+  `tools/list`, `tools/call` with read-only aggregate tools: `top_spending_team` (windows:
+  `today|yesterday|7d|24h`), `team_spend`, `error_rate`, `provider_health`, `cache_stats`,
+  `recent_traces`. `scripts/mcp_stdio.py` bridges stdio MCP clients (Claude Desktop etc.).
+- **Admin UI**: `GET /admin-ui` — single-file dashboard (overview cards + spend bars, trace
+  explorer with detail modal, team management, prompt versions/promote, eval runner, agent
+  tester). Paste the admin token once; it is kept in localStorage.
+- **Load test (G2)** — `python3 scripts/loadtest.py --concurrency 50` (50 concurrent streams,
+  gateway phase = cache-bypass `temperature=0.7`, then cache-eligible misses). Recorded run
+  (mock provider, in-process FastEmbed, this sandbox):
+
+  | phase | overhead p50 | overhead p95 | TTFT p95 | errors |
+  |---|---|---|---|---|
+  | A cache-bypass | 0 ms | 0 ms | 112 ms | 0 |
+  | B cache-eligible miss | 233 ms | 464 ms | 581 ms | 0 |
+
+  Gate (phase A overhead p95 < 50 ms): **PASS**. Honest reading: the pure gateway path
+  (auth→route→admission→executor) is sub-millisecond; phase B's cost is the in-process
+  embedding lookup under 50-way CPU contention — in production use the API embedder or a
+  dedicated embedding service.
+
+Demo:
+```bash
+curl -s -H "Authorization: Bearer $ADMIN_TOKEN" "localhost:8080/admin/metrics/overview?window_s=0" | jq .
+curl -s -X POST localhost:8080/mcp -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"top_spending_team","arguments":{"window":"24h"}}}'
+open localhost:8080/admin-ui
+```
+
+## Contract
+
+| Endpoint | Behaviour |
+|---|---|
+| `POST /v1/chat/completions` | OpenAI shape, stream+tools, Bearer team key, `X-Tomato-*` headers (`-cache`: miss/hit_exact/hit_semantic/bypass) |
+| `GET /v1/models` | `auto` + every configured model |
+| `GET /v1/usage` | per-team RPM/budget/tokens + cache stats |
+| `GET /api/status` | breaker snapshots, cache stats, trace pipeline, store backend |
+| `POST /api/eval/team` | `{rpm?,budget_inr?,blocked_topics?,token_budget?,policy?,cache_*?}` → `{"api_key","team_id"}` (needs `ENABLE_EVAL_HOOKS=true`) |
+| `GET /api/eval/providers` | `{"providers":[...]}` chaos-accepted names |
+| `GET /health` | role, providers, hook flag, limiter/store/embedder backends |
+| `POST/PATCH /admin/teams…`, `/keys`, `/revoke` | control plane (admin token): CRUD, key rotate/revoke |
+| `POST/GET /admin/prompts…`, `/promote` | prompt versions + production label flip |
+| `POST/GET /admin/eval-datasets`, `/admin/eval-runs` | eval datasets + background runs with accuracy/latency/cost report |
+
+Errors: `401 invalid_api_key`, `400 blocked_topic` / `invalid_request`,
+`429 rate_limit_exceeded` / `budget_exceeded` / `token_budget_exceeded` (with `Retry-After`),
+`502 schema_validation_failed`, `503 all_providers_failed` (OpenAI envelope).
+
+## Honest limitations (Phase 3)
+
+- Circuit breaker state is per-process; Redis-shared breaker is a later step
+  (limiter/budget state is already Redis-shared via Lua).
+- Semantic vectors live in-process; pgvector persistence is next (schema in docker-compose
+  already uses the pgvector image). Cache is lost on restart — acceptable for v1.
+- Blocked topics match by substring + token containment, deliberately not embedding
+  similarity (false-block risk on unrelated requests).
+- Prices are USD list-price estimates converted at `TOMATO_USD_INR`; verify before billing.
+
+## Docker
+
+```bash
+cp .env.example .env   # fill keys as needed
+docker compose up --build   # app :8080, postgres(pgvector) :5432, redis :6379
+```
+
+First embedding call downloads the MiniLM model (~90MB) into the container cache;
+the gateway warms it up in the background at startup.
