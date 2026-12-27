@@ -174,6 +174,23 @@ curl -s -X POST localhost:8080/mcp -H "Authorization: Bearer $ADMIN_TOKEN" \
 open localhost:8080/admin-ui
 ```
 
+## Phase 7: Render deployment + durability upgrades
+
+Adopted from the split-service reference deployment (pujari-shivaraj/gateway):
+
+- **Redis Streams trace pipeline** — with `REDIS_URL` set, traces are XADD'ed to a
+  Redis Stream (`tomato:traces`, MAXLEN ~100k) and a consumer-group worker batches
+  them into Postgres, acking only after a successful write. Unacked entries
+  redeliver after a crash instead of dying with an in-process queue. Without
+  `REDIS_URL` the bounded in-process queue is used (dev/tests unchanged).
+- **Breaker snapshots published to Redis** every 10 s (`tomato:breakers`, 30 s TTL);
+  `/admin/console` surfaces them as `breakers_shared` and the Providers page shows
+  cluster state next to the local one.
+- **uvloop + httptools** in the Docker image CMD (C event loop / HTTP parser).
+- **Render blueprint** (`render.yaml`): one free Docker web service, health check
+  `/health`, secrets via dashboard (`DATABASE_URL` Neon, `REDIS_URL` Upstash,
+  provider keys, generated `ADMIN_TOKEN`). Step-by-step: `docs/DEPLOY_RENDER.md`.
+
 ## Contract
 
 | Endpoint | Behaviour |

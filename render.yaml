@@ -1,0 +1,32 @@
+# Tomato AI Platform — Render Blueprint (single web service, Docker).
+# Deploy: Render Dashboard -> New -> Blueprint -> connect this repo -> Apply.
+# Then set the sync:false secrets in the dashboard (see docs/DEPLOY_RENDER.md).
+# Free tier: the service sleeps when idle; first request after sleep is slow.
+services:
+  - type: web
+    name: tomato-gateway
+    runtime: docker
+    plan: free
+    region: singapore
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: SERVICE_ROLE
+        value: all
+      - key: ENABLE_EVAL_HOOKS
+        value: "false"
+      - key: TOMATO_MOCK_PROVIDER
+        value: "true"
+      # Secrets — set these in the Render dashboard, never commit values.
+      - key: DATABASE_URL      # Neon Postgres connection string
+        sync: false
+      - key: REDIS_URL         # Upstash rediss:// URL
+        sync: false
+      - key: ADMIN_TOKEN       # dashboard/MCP token (auto-generated)
+        generateValue: true
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false

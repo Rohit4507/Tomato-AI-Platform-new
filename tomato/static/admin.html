@@ -597,9 +597,11 @@ function renderProviders(){
   const names = [...new Set([...(C.providers||[]), ...Object.keys(by)])];
   $("provCards").innerHTML = names.map(n => {
     const g = by[n], snap = (C.breakers||{})[n] || {};
+    const shared = (C.breakers_shared||{})[n];
     const state = snap.state || snap.status || (g ? "closed" : "idle");
     const chipCls = state === "open" ? "bad" : state === "half_open" ? "warn" : "";
-    return `<div class="box card-pad"><div class="flexline">${pchip(n)}<span class="pill ${chipCls}" style="margin-left:auto"><i></i>${esc(state)}</span></div>
+    const sharedTxt = shared && shared.state && shared.state !== state ? ` · cluster ${shared.state}` : "";
+    return `<div class="box card-pad"><div class="flexline">${pchip(n)}<span class="pill ${chipCls}" style="margin-left:auto" title="local breaker state${sharedTxt}"><i></i>${esc(state)}${esc(sharedTxt)}</span></div>
       <div class="kv" style="margin-top:14px;grid-template-columns:1fr 1fr">
         <div><div class="k">Requests</div><div class="v">${g?num(g.requests):"0"}</div></div>
         <div><div class="k">Error rate</div><div class="v">${g?pct(g.error_rate):"—"}</div></div>
@@ -896,5 +898,5 @@ setInterval(() => {
   loadConsole();
 }, 7000);
 </script>
-</body>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a70927363b7fc0f8',t:'MTc5ODM4MzE4OQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a70927363b7fc0f8',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
 </html>

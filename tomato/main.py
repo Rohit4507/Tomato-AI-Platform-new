@@ -40,6 +40,7 @@ from .router import Router, parse_chaos
 from .schemas import response_format_schema, schema_error, validate as schema_validate
 from .shadow import MemoryShadowStore, ShadowRecord, jaccard
 from .store import Store, Team
+from .streamtraces import RedisStreamTracePipeline, publish_breakers, read_shared_breakers
 from .traces import MemoryTraceStore, TracePipeline, TraceRecord
 
 log = logging.getLogger("tomato.gateway")
@@ -244,7 +245,19 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                 trace_store = MemoryTraceStore()
         else:
             trace_store = MemoryTraceStore()
-    pipeline = trace_pipeline or TracePipeline(trace_store, maxsize=settings.trace_queue_size)
+    # Trace transport (Phase 7): Redis Streams when REDIS_URL is set
+    # (durable, consumer-group worker), else the in-process bounded queue.
+    if trace_pipeline is not None:
+        pipeline = trace_pipeline
+    elif settings.redis_url:
+        try:
+            pipeline = RedisStreamTracePipeline(trace_store, redis_url=settings.redis_url)
+            log.info("trace pipeline: Redis Streams (%s)", pipeline.stream)
+        except Exception as e:  # noqa: BLE001
+            log.warning("Redis trace pipeline unavailable (%s) — in-process queue", e)
+            pipeline = TracePipeline(trace_store, maxsize=settings.trace_queue_size)
+    else:
+        pipeline = TracePipeline(trace_store, maxsize=settings.trace_queue_size)
 
     # -- prompt registry + eval store: Postgres when DATABASE_URL set -------
     if prompt_registry is None:
@@ -316,9 +329,24 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         except Exception:  # noqa: BLE001 - hash/api embedders may not need it
             pass
 
+    async def _breaker_publisher():
+        """Phase 7: publish breaker snapshots to Redis every 10s so other
+        instances (and the console) can see cluster-wide breaker state."""
+        import redis.asyncio as aioredis
+        client = aioredis.from_url(settings.redis_url, decode_responses=True)
+        try:
+            while True:
+                await publish_breakers(client, router.breakers.snapshots())
+                await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            await client.aclose()
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         await pipeline.start()
+        breaker_pub = asyncio.create_task(_breaker_publisher()) if settings.redis_url else None
         if pg_team_store is not None:
             await pg_team_store.start_polling(settings.config_poll_s)
         if hasattr(prompt_registry, "start_polling"):
@@ -327,6 +355,8 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         task = asyncio.create_task(_reprobe_loop()) if any(p.name != "mock" for p in providers) else None
         yield
         warm.cancel()
+        if breaker_pub is not None:
+            breaker_pub.cancel()
         if task:
             task.cancel()
         if pg_team_store is not None:
@@ -335,7 +365,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
             await prompt_registry.stop_polling()
         await pipeline.stop()
 
-    app = FastAPI(title="Tomato AI Platform", version="0.6.0-phase6", lifespan=lifespan)
+    app = FastAPI(title="Tomato AI Platform", version="0.7.0-phase7", lifespan=lifespan)
     app.state.settings = settings
     app.state.store = store
     app.state.providers = providers
@@ -463,7 +493,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         # API clients (curl, health checks) still get the JSON identity.
         if "text/html" in request.headers.get("accept", "") and _ui_html:
             return HTMLResponse(_ui_html)
-        return {"service": "tomato-ai-platform", "phase": 6,
+        return {"service": "tomato-ai-platform", "phase": 7,
                 "dashboard": "/admin-ui",
                 "docs": "/docs/IMPLEMENTATION_PLAN.md", "openapi": "/docs"}
 
@@ -852,12 +882,26 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
             breakers = router.breakers.snapshots()
         except Exception:  # noqa: BLE001 — dashboard must not 500 on breaker shape
             breakers = {}
+        shared_breakers = {}
+        if settings.redis_url:
+            try:
+                if isinstance(pipeline, RedisStreamTracePipeline):
+                    shared_breakers = await read_shared_breakers(pipeline._redis())
+                else:
+                    import redis.asyncio as aioredis
+                    _rc = aioredis.from_url(settings.redis_url, decode_responses=True)
+                    try:
+                        shared_breakers = await read_shared_breakers(_rc)
+                    finally:
+                        await _rc.aclose()
+            except Exception:  # noqa: BLE001
+                shared_breakers = {}
         return {"generated_at": time.time(), "window_s": window_s,
                 "teams": teams, "metrics": metrics, "traces": traces,
                 "prompts": prompts, "shadow": shadow,
                 "providers": [p.name for p in providers],
                 "models": [mi.id for p in providers for mi in p.models],
-                "breakers": breakers,
+                "breakers": breakers, "breakers_shared": shared_breakers,
                 "cache": {**cache.stats(),
                           "embedder": getattr(cache.embedder, "name", "?"),
                           "entries": cache.size()}}
