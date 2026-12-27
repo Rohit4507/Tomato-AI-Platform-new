@@ -131,6 +131,10 @@ class PostgresTeamStore:
         self._by_hash: dict[str, Team] = {}
         self._poll_task: asyncio.Task | None = None
 
+    def list_teams(self) -> list[Team]:
+        """Cache-backed list (poller refreshes _teams every second)."""
+        return list(self._teams.values())
+
     # -- schema / refresh (sync; call via to_thread) ---------------------------
     def ensure_schema(self) -> None:
         with _connect(self._dsn) as conn:

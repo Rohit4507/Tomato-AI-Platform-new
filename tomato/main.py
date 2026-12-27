@@ -830,6 +830,38 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         return {"run": run}
 
     # ------------------------------------------- Phase 6: metrics/traces/shadow/MCP/UI
+    @app.get("/admin/console")
+    async def admin_console(request: Request):
+        """One-shot aggregate for the dashboard (auto-refresh friendly):
+        teams + windowed metrics + recent traces + prompts + shadow +
+        providers/models/breakers/cache in a single call."""
+        guard = _admin_guard(request)
+        if guard:
+            return guard
+        try:
+            window_s = float(request.query_params.get("window_s", "86400"))
+        except ValueError:
+            window_s = 86400.0
+        since = (time.time() - window_s) if window_s > 0 else None
+        teams = [_team_public(t) for t in await asyncio.to_thread(store.list_teams)]
+        metrics = await trace_store.aggregate(since)
+        traces = await trace_store.query(limit=200)
+        prompts = await asyncio.to_thread(prompt_registry.list_prompts)
+        shadow = await shadow_store.summary()
+        try:
+            breakers = router.breakers.snapshots()
+        except Exception:  # noqa: BLE001 — dashboard must not 500 on breaker shape
+            breakers = {}
+        return {"generated_at": time.time(), "window_s": window_s,
+                "teams": teams, "metrics": metrics, "traces": traces,
+                "prompts": prompts, "shadow": shadow,
+                "providers": [p.name for p in providers],
+                "models": [mi.id for p in providers for mi in p.models],
+                "breakers": breakers,
+                "cache": {**cache.stats(),
+                          "embedder": getattr(cache.embedder, "name", "?"),
+                          "entries": cache.size()}}
+
     @app.get("/admin/metrics/overview")
     async def admin_metrics_overview(request: Request):
         guard = _admin_guard(request)
