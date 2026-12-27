@@ -159,6 +159,12 @@ class Executor:
                 except httpx.HTTPError as e:
                     err = ProviderError(f"{provider.name} transport error: {e}", 502)
                     result, ms = None, (time.perf_counter() - started) * 1000
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001 - a provider bug must fail over, not 500
+                    err = ProviderError(
+                        f"{provider.name} unexpected error: {type(e).__name__}: {e}", 502)
+                    result, ms = None, (time.perf_counter() - started) * 1000
 
                 if err is None:
                     health.observe(ms)

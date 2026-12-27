@@ -269,6 +269,30 @@ def test_loadtest_percentile_unit():
     assert mod.percentile([], 0.95) is None
 
 
+def test_admin_console_aggregate():
+    cap = FixedProvider("cap")
+    tstore = MemoryTraceStore()
+    app = make_app([cap], trace_store=tstore)
+    with TestClient(app) as client:
+        key, tid = team(client, cache_enabled=False, shadow_model="cap-1",
+                        ab_model="cap-1", ab_percent=50)
+        chat(client, key, "console check")
+        assert _wait_for(lambda: asyncio.run(tstore.count()) >= 1)
+        r = client.get("/admin/console?window_s=86400", headers=ADMIN)
+        assert r.status_code == 200, r.text
+        c = r.json()
+        for k in ("teams", "metrics", "traces", "prompts", "shadow",
+                  "providers", "models", "breakers", "cache", "generated_at"):
+            assert k in c, k
+        mine = [t for t in c["teams"] if t["id"] == tid][0]
+        assert mine["shadow_model"] == "cap-1" and mine["ab_percent"] == 50
+        assert mine["policy"] and "blocked_topics" in mine
+        assert c["metrics"]["requests"] >= 1
+        assert c["traces"] and c["traces"][0]["request_id"]
+        assert "refund-triage" in c["prompts"]
+        assert client.get("/admin/console").status_code == 401
+
+
 # -------------------------------------------------------------------- Postgres
 PG_DSN = "host=/tmp port=5433 user=postgres dbname=postgres"
 

@@ -5,8 +5,48 @@ budgets, semantic cache, guardrails, prompt registry, evals and async tracing �
 refund-resolution agent that only talks to LLMs through this gateway.
 
 **Plan:** [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) — phases, files, acceptance gates.
-**Status:** Phase 5 (reference refund agent) implemented; Phase 6 (dashboard/load test/bonus) per plan.
-66 tests pass (`pytest -q`).
+**Status:** Phases 1–7 implemented (gateway core, routing/resilience, guardrails/cache/
+persistence, control plane/prompts/evals, refund agent, dashboard/shadow/A-B/MCP/load test,
+Redis-Streams durability + Render/Vercel deployment). 82 tests pass (`pytest -q`).
+**Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md) — diagrams, data model, trade-offs.
+
+## Live demo & test logins (works in incognito, no signup)
+
+- **Full live deployment (Render):** https://tomato-gateway-ym9w.onrender.com —
+  `GET /health` shows `providers: ["groq","gemini","openai","mock"]`, `RedisLimiter`,
+  `PostgresTeamStore`, FastEmbed. (Free tier may take ~1 min on the first request after idle.)
+- **Demo team key for the Render deployment:**
+  `tmt_Y0FJ1G4_el6NOCb1plExyZgsfnXuRlGF` — intentional public test login with a hard budget cap
+  (created as team `grader-demo`, RPM 30, budget ₹25, so abuse self-limits via the Lua
+  budget gate). Use it directly, e.g.:
+
+  ```bash
+  KEY=tmt_Y0FJ1G4_el6NOCb1plExyZgsfnXuRlGF
+  curl -s https://tomato-gateway-ym9w.onrender.com/v1/chat/completions \
+    -H "Authorization: Bearer $KEY" -H 'content-type: application/json' \
+    -d '{"model":"auto","messages":[{"role":"user","content":"hello"}]}'
+  curl -s https://tomato-gateway-ym9w.onrender.com/v1/usage -H "Authorization: Bearer $KEY"
+  ```
+
+- **Dashboard:** open `/` or `/admin-ui` on either deployment. On Render the admin token
+  is a generated secret and is deliberately **not** published (real provider keys are
+  attached — anyone with it could mint unlimited-budget teams). The dashboard UI itself
+  loads publicly; authenticated data needs the admin token.
+- **Refund agent demo:** `POST /agent/conversations` with the demo team key:
+  `TMT-1001` → `refund_issued`, `TMT-1002` → `escalated` (> ₹5,000), `TMT-1003` → `rejected`.
+- **Mock-only dashboard demo (Vercel):** https://tomato-ai-platform-new.vercel.app —
+  there the demo admin token `dev-admin-token` works (safe: mock provider only, no real
+  keys), and you can create your own team in the UI (**Teams → New team**, RPM 60,
+  budget ₹100) and copy the `tmt_…` key shown once:
+
+  ```bash
+  KEY=$(curl -s -X POST https://tomato-ai-platform-new.vercel.app/admin/teams \
+    -H "Authorization: Bearer dev-admin-token" -H 'content-type: application/json' \
+    -d '{"name":"grader-demo","rpm":60,"budget_inr":100}' | jq -r .api_key)
+  ```
+
+  Local shortcut: with `ENABLE_EVAL_HOOKS=true` (dev only, **off** on both public demos),
+  `POST /api/eval/team` creates a team in one call.
 
 ## Quick start (mock provider — no keys needed)
 
@@ -191,6 +231,32 @@ Adopted from the split-service reference deployment (pujari-shivaraj/gateway):
   `/health`, secrets via dashboard (`DATABASE_URL` Neon, `REDIS_URL` Upstash,
   provider keys, generated `ADMIN_TOKEN`). Step-by-step: `docs/DEPLOY_RENDER.md`.
 
+## Feature status
+
+| Area | Status |
+|---|---|
+| OpenAI-compatible `POST /v1/chat/completions` (streaming SSE, tools), `GET /v1/models`, `GET /v1/usage` | ✅ Implemented |
+| Routing policies (cheapest / fastest Peak-EWMA / best-quality), fallback, `X-Tomato-Chaos` | ✅ Implemented |
+| Circuit breakers, one retry, provider fallback | ✅ Implemented (state per-process; snapshots shared via Redis) |
+| Atomic budgets: RPM + ₹ + token budget (Redis Lua reserve/settle) | ✅ Implemented |
+| PII redaction/restore (Aadhaar Verhoeff, PAN, Luhn, UPI, IFSC, phones, Devanagari) | ✅ Implemented |
+| Blocked topics + JSON-schema validation with one repair retry | ✅ Implemented |
+| Semantic cache with entity guard (exact + cosine) | ✅ Implemented (vectors in-process; pgvector is next) |
+| Postgres persistence (teams, traces, prompts, evals, shadow) + in-memory fallback | ✅ Implemented |
+| Durable tracing: Redis Streams consumer group, ack-after-write | ✅ Implemented |
+| Prompt registry (immutable versions, production label, flip-to-promote) | ✅ Implemented |
+| Eval runner (accuracy/latency/cost per prompt × model) | ✅ Implemented |
+| Admin control plane: teams CRUD, key rotate/revoke, dashboard (`/admin-ui`, `/admin/console`) | ✅ Implemented |
+| Metrics/traces APIs, shadow traffic, A/B routing | ✅ Implemented |
+| MCP server (`POST /mcp`, 6 read-only tools) + stdio shim | ✅ Implemented |
+| Reference refund agent (`lookup_order` / `issue_refund` / `escalate_to_human`, ₹5,000 policy) | ✅ Implemented |
+| Load test (`scripts/loadtest.py`, 50-way, gate PASS) + 82 pytest tests | ✅ Implemented |
+| Deployment: Docker Compose, Render blueprint (`render.yaml`), live Vercel demo | ✅ Implemented |
+| Multi-replica shared breaker state (authoritative) | ⚠️ Partial — snapshots published to Redis, not yet authoritative |
+| pgvector-persisted semantic vectors | ⚠️ Partial — schema targets pgvector image; vectors in-process in v1 |
+
+Known limitations are listed under "Honest limitations" below and in ARCHITECTURE.md.
+
 ## Contract
 
 | Endpoint | Behaviour |
@@ -219,6 +285,25 @@ Errors: `401 invalid_api_key`, `400 blocked_topic` / `invalid_request`,
 - Blocked topics match by substring + token containment, deliberately not embedding
   similarity (false-block risk on unrelated requests).
 - Prices are USD list-price estimates converted at `TOMATO_USD_INR`; verify before billing.
+
+## AI usage log
+
+This project was built with an AI coding assistant (Arena agent / LLM) as the primary
+implementation tool, under the author's direction:
+
+- **Used for:** phase-by-phase implementation drafts (gateway, guardrails, cache, control
+  plane, agent, dashboard), competitor-repository research and synthesis, test drafting,
+  refactoring/debugging cycles, dashboard UI design, and documentation (README,
+  ARCHITECTURE.md, deploy guides).
+- **Author's role:** defined scope and acceptance gates, ran the system locally
+  (Docker Compose with Postgres/Redis + real provider keys), debugged deployment and
+  environment issues, deployed the live demo, and verified behaviour end-to-end
+  (agent outcomes, dashboard, load test).
+- **Verification:** no AI-generated code was shipped untested — every phase was gated on
+  the pytest suite (82 tests passing) plus live smoke tests described in each phase
+  section above. Limitations are documented honestly rather than hidden.
+- **Secrets:** no API keys or tokens were committed (`.env` is git-ignored; only
+  `.env.example` with placeholders is tracked).
 
 ## Docker
 

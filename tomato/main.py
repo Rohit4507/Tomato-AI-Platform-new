@@ -49,18 +49,22 @@ log = logging.getLogger("tomato.gateway")
 def default_providers(settings: Settings) -> list[Provider]:
     """Prices are USD per 1M tokens, list-price estimates (verify before billing)."""
     providers: list[Provider] = []
+    # Model IDs track vendor deprecations (verified Dec 2026): Groq shut down
+    # llama-3.1-8b-instant / llama-3.3-70b-versatile on 2026-08-16 (free/dev
+    # keys) -> openai/gpt-oss-20b / openai/gpt-oss-120b. Gemini 2.5 Flash/Lite
+    # return 404 for new projects -> gemini-3.5-flash-lite / gemini-3.8-flash.
     if settings.groq_api_key:
         providers.append(OpenAICompatProvider(
             "groq", "https://api.groq.com/openai/v1", settings.groq_api_key, [
-                ModelInfo("llama-3.1-8b-instant", "groq", 1, 2, 0.05, 0.08, 300),
-                ModelInfo("llama-3.3-70b-versatile", "groq", 3, 5, 0.59, 0.79, 600),
+                ModelInfo("openai/gpt-oss-20b", "groq", 1, 3, 0.075, 0.30, 300),
+                ModelInfo("openai/gpt-oss-120b", "groq", 3, 6, 0.15, 0.60, 600),
             ]))
     if settings.gemini_api_key:
         providers.append(OpenAICompatProvider(
             "gemini", "https://generativelanguage.googleapis.com/v1beta/openai",
             settings.gemini_api_key, [
-                ModelInfo("gemini-2.5-flash-lite", "gemini", 1, 3, 0.10, 0.40, 500),
-                ModelInfo("gemini-2.5-flash", "gemini", 2, 5, 0.30, 2.50, 700),
+                ModelInfo("gemini-3.5-flash-lite", "gemini", 1, 3, 0.30, 2.50, 500),
+                ModelInfo("gemini-3.8-flash", "gemini", 2, 6, 0.75, 3.75, 700),
             ]))
     if settings.openai_api_key:
         providers.append(OpenAICompatProvider(
@@ -1167,6 +1171,11 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                         candidates = [cand] + [c for c in candidates if c[1].id != team.ab_model]
                         break
 
+        # Chaos injection: named providers are attempted first (recorded as
+        # chaos attempts) so failover is exercised even when policy routing
+        # would not have picked them first (e.g. mock demoted for `auto`).
+        candidates = router.chaos_first(candidates, chaos)
+
         # Admission: price the reservation at the most expensive candidate
         # failover could land on, so spend cannot overshoot the budget.
         est_micro = max(estimate_micro_inr(mi, tokens_in, max_out, settings.usd_inr)
@@ -1412,9 +1421,12 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
             to_store = copy.deepcopy(resp)
             to_store["_tomato_meta"] = {"provider": served_provider.name,
                                        "model": served_model.id}
-            await cache.store(team.id, route_key, prompt_text, provider_body, to_store,
-                              ttl_s=team.cache_ttl_s,
-                              embed_timeout_s=settings.cache_embed_timeout_s)
+            try:
+                await cache.store(team.id, route_key, prompt_text, provider_body, to_store,
+                                  ttl_s=team.cache_ttl_s,
+                                  embed_timeout_s=settings.cache_embed_timeout_s)
+            except Exception as e:  # noqa: BLE001 - cache must never fail a good response
+                log.warning("cache store failed (non-fatal): %s", e)
         elif finish_reason == "length" and skip is None and team.cache_enabled:
             cache.note_bypass(team.id, "truncated")
 

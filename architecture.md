@@ -11,14 +11,35 @@ talks to LLMs through this gateway.
 
 ```mermaid
 flowchart LR
-    Client["Product teams / eval scripts"] -->|Bearer tmt_ key| GW["Gateway (FastAPI, uvloop)<br/>tomato/main.py"]
-    GW --> Limiter["Redis Lua limiter<br/>RPM + ₹/token budgets"]
-    GW --> PG[("Postgres<br/>teams · traces · prompts · evals · shadow")]
-    GW --> Redis[("Redis<br/>limits · trace stream · breaker snapshots")]
-    GW --> Providers["Groq · Gemini · OpenAI · Anthropic · Mock"]
-    GW -->|"XADD tomato:traces"| Redis
-    Redis -->|"XREADGROUP batch"| GW
-    UI["Admin UI /admin-ui<br/>+ /agent + /mcp"] --> GW
+    subgraph Clients["Clients"]
+        T["Product teams<br/>Bearer tmt_ key"]
+        E["Eval scripts"]
+    end
+    subgraph GW["Gateway · FastAPI (uvloop) — tomato/main.py"]
+        AUTH["Auth<br/>SHA-256 digest"]
+        PR["Prompt resolve<br/>+ render"]
+        PII["PII redact<br/>+ blocked topics"]
+        ROUTE["Router + Breaker<br/>Peak-EWMA TTFT"]
+        LIM["Admission<br/>Redis Lua reserve"]
+        CACHE["Semantic cache<br/>cosine + entity guard"]
+        EXEC["Executor<br/>retry + fallback"]
+        SCH["Schema validate<br/>+ 1 repair"]
+        AUTH --> PR --> PII --> ROUTE --> LIM --> CACHE --> EXEC --> SCH
+    end
+    subgraph Data["Data stores"]
+        PG[("Postgres<br/>teams · traces · prompts<br/>evals · shadow")]
+        RD[("Redis<br/>Lua limits · trace stream<br/>breaker snapshots")]
+    end
+    PROV["Groq · Gemini · OpenAI<br/>Anthropic · Mock"]
+    CTRL["Control plane<br/>Admin UI · Agent · Evals · MCP"]
+    T --> AUTH
+    E --> AUTH
+    EXEC --> PROV
+    LIM --> RD
+    CACHE --> PG
+    CTRL --> GW
+    SCH -->|"trace enqueue"| RD
+    RD -->|"XREADGROUP → batch write"| PG
 ```
 
 One image runs everything (`SERVICE_ROLE=all`, Dockerfile, uvloop +
@@ -70,6 +91,29 @@ has the step-by-step.
     overhead (provider time excluded), cache status, fallback, A/B
     bucket, prompt@version.
 
+```mermaid
+flowchart TD
+    A["POST /v1/chat/completions"] --> B{"API key<br/>valid?"}
+    B -- No --> E401["401 invalid_api_key"]
+    B -- Yes --> C["Prompt resolve<br/>PII redact · blocked topics"]
+    C --> D{"Blocked topic<br/>or bad schema?"}
+    D -- Yes --> E400["400"]
+    D -- No --> F["Route by team policy<br/>cheapest / fastest / quality"]
+    F --> G{"Redis Lua admission<br/>RPM · ₹ budget · tokens"}
+    G -- Reject --> E429["429 + Retry-After"]
+    G -- Reserve --> H{"Cache hit?<br/>exact + entity guard"}
+    H -- Yes --> R["Replay answer · settle ₹0"]
+    H -- No --> I["Provider call<br/>breaker · retry · fallback"]
+    I --> J{"Schema<br/>valid?"}
+    J -- No --> K["1 repair retry"]
+    K --> L{"Valid now?"}
+    L -- No --> E502["502 schema_validation_failed"]
+    L -- Yes --> M["Cache store (redacted)<br/>PII restore · settle"]
+    J -- Yes --> M
+    M --> N[("Trace → Redis Stream<br/>→ worker → Postgres")]
+    R --> N
+```
+
 ## Durability: traces
 
 With `REDIS_URL` set, traces are `XADD`ed to the `tomato:traces` Redis
@@ -78,6 +122,35 @@ Stream (MAXLEN ~100k) and a consumer-group worker (`tomato/streamtraces.py`)
 write — unacked entries redeliver after a crash. `enqueue()` never
 blocks a request; failures drop+count. Without Redis, a bounded
 in-process queue with the same contract is used (dev/tests).
+
+## Data model
+
+**Postgres** (`tomato/pgstore.py`; identical in-memory stores are used when
+`DATABASE_URL` is unset):
+
+| Table | Key / identity | Contents |
+|---|---|---|
+| `teams` | `id` PK, `api_key_hash` UNIQUE (SHA-256 digest only — plaintext keys are never stored) | name, key prefix for display, rpm, budget (₹ + micro-INR), token budget, blocked topics, routing policy, cache threshold/TTL, shadow/A-B config, created_at |
+| `traces` | `request_id` PK (makes stream redelivery idempotent) | ts, team, route/requested+served model/provider, attempts JSONB, prompt/completion tokens, cost micro-INR, latency + overhead ms, cache status, A/B bucket, fallback, status/error, prompt preview + `prompt_id@version` |
+| `prompts` | (`id`, `version`) composite PK — versions are immutable | template, variable list, description, created_at |
+| `prompt_labels` | `id` PK | the `production` pointer (label flip = promotion, no deploy) |
+| `eval_datasets` | `name` PK | cases JSONB (input/messages/variables/expected) |
+| `eval_runs` | `id` PK | dataset, prompt×model config, per-cell results (accuracy/latency/cost), summary, status, timestamps |
+| `shadow_comparisons` | `id` BIGSERIAL PK | request/team, primary vs shadow model, agreement, Jaccard similarity, primary/shadow latency + cost, error |
+
+**Redis** (`tomato/limiter.py`, `tomato/streamtraces.py`):
+
+- `rl:{team_id}:{key_id}` — RPM sliding-window sorted set (Lua-maintained).
+- `bud:{team_id}` — budget hash (`spent` / `reserved` / token counters), plus a
+  reservations sorted set for expiring holds; reserve → settle is one Lua script.
+- `tomato:traces` — Redis Stream (consumer group `tomato-trace-writers`,
+  MAXLEN ~100k); acked only after the Postgres batch write succeeds.
+- `tomato:breakers` — breaker snapshot hash with 30 s TTL, published every 10 s
+  for cluster visibility in `/admin/console`.
+
+**In-process only (v1):** semantic-cache vectors + exact-hash entries, breaker
+state, Peak-EWMA TTFT estimates. Documented limits of this choice are under
+"Scaling notes".
 
 ## Module map
 
@@ -110,6 +183,66 @@ in-process queue with the same contract is used (dev/tests).
   the client response.
 - **MCP**: `POST /mcp` (admin token) + `scripts/mcp_stdio.py` shim for
   stdio clients — "which team spent the most yesterday?" is one tool call.
+
+## Deployment
+
+```mermaid
+flowchart TB
+    subgraph Render["Render · Singapore · free"]
+        WEB["tomato-gateway<br/>Docker image · uvloop<br/>/ (UI) · /admin-ui · /agent · /mcp · /v1"]
+    end
+    subgraph Neon["Neon · free Postgres"]
+        PG[("teams · traces · prompts<br/>evals · shadow_comparisons")]
+    end
+    subgraph Upstash["Upstash · free Redis"]
+        RD[("Lua limits · tomato:traces stream<br/>tomato:breakers snapshots")]
+    end
+    DEV["Browser / curl / grader"] --> WEB
+    WEB --> PG
+    WEB --> RD
+    WEB -.->|"HTTPS"| PROV["Groq · Gemini · OpenAI"]
+```
+
+Local development is the same image via `docker compose up --build`
+(app + pgvector Postgres + Redis). See `docs/DEPLOY_RENDER.md`.
+
+## Trade-offs
+
+- **Atomic Lua admission vs a Redis pipeline** — budgets are a correctness
+  contract, so RPM/₹/token reserve+settle is a single Lua script (no overshoot
+  under concurrency). Cost: slightly more complex failure handling than a
+  best-effort pipeline that admits small overshoot.
+- **Entity-guarded semantic cache vs pure cosine similarity** — a hit needs
+  cosine ≥ threshold *and* exact entity-fingerprint equality (amount bound to
+  currency+scale, negation, IDs, script). We accept a lower hit rate so a
+  paraphrase can never serve an answer about a different amount or a negated
+  request.
+- **Substring blocked topics vs embedding matching** — deterministic matching
+  is auditable and cannot false-block unrelated requests near a topic.
+  Cost: misses obfuscated/paraphrased wording (accepted, documented).
+- **Redis Streams tracing, ack-after-write vs in-process queue** — at-least-once
+  delivery with `request_id` PK idempotency survives crashes; cost is an extra
+  hop before traces are queryable. Without Redis the in-process queue keeps the
+  same never-block contract for dev/tests.
+- **Per-process breakers + shared snapshots vs Redis-authoritative breakers** —
+  local state is fastest and simplest; snapshots give cluster visibility now,
+  authoritative shared state is the documented next step for horizontal scale.
+- **In-process FastEmbed + in-memory vectors vs API embedder + pgvector** —
+  zero-config local dev and privacy; measured cost is CPU contention at 50-way
+  concurrency (464 ms p95 vs <1 ms pure gateway path). Production path: API
+  embedder or dedicated service, pgvector schema already in place.
+- **One image, `SERVICE_ROLE=all` vs split gateway/worker/control services** —
+  one-command demo and one deployable for a hackathon; the split-service split
+  points (stream consumer, prompt/eval stores) are already isolated if scale
+  demands it.
+- **Eval hooks gated off in public deploys** — `POST /api/eval/team` and chaos
+  are enabled only with `ENABLE_EVAL_HOOKS=true` (local/dev + graders locally);
+  the public demo creates teams via the authenticated admin API instead, so
+  anonymous internet users cannot mint keys or poison shared breaker/cache
+  state. Chaos attempts never trip breakers or populate cache either way.
+- **Mock-first providers** — the mock provider makes every gate deterministic
+  and free to test; real providers (Groq/Gemini/OpenAI-compatible) slot in
+  behind the same executor with no pipeline changes.
 
 ## Scaling notes (what breaks first at 10×)
 

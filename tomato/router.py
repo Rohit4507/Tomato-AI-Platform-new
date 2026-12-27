@@ -112,25 +112,60 @@ class Router:
         return sorted(entries, key=lambda e: (
             estimate_micro_inr(e[1], tokens_in, max_out, self.usd_inr), e[1].price_rank))
 
+    @staticmethod
+    def _mock_last(entries: list[tuple[Provider, ModelInfo]]):
+        """Mock is a last-resort candidate for auto/policy routing.
+
+        Its price/TTFT are 0/~0, so without this it would win `cheapest` and
+        `fastest` forever and real providers would never serve `auto`
+        requests (general QnA would get canned mock echoes). Explicit
+        `mock`/`mock-1` requests still head the list (handled by caller);
+        with only mock configured behaviour is unchanged.
+        """
+        real = [e for e in entries if e[0].name.lower() != "mock"]
+        mock = [e for e in entries if e[0].name.lower() == "mock"]
+        return real + mock if real else entries
+
+    @staticmethod
+    def chaos_first(candidates, chaos: set[str]):
+        """Promote chaos-named candidates to the front (stable).
+
+        Chaos is an explicit per-request failure injection: the named
+        provider must be *attempted* (recorded as a chaos attempt) and then
+        failed over, even if policy routing would not have picked it first
+        (e.g. mock demoted to last-resort for `auto`).
+        """
+        if not chaos:
+            return candidates
+        hit = [c for c in candidates if chaos_matches(c[0].name, c[1].id, chaos)]
+        rest = [c for c in candidates if c not in hit]
+        return hit + rest
+
     def candidates(self, requested_model: str | None, providers: list[Provider],
                    policy: str = "cheapest", tokens_in: int = 64,
                    max_out: int | None = None) -> list[tuple[Provider, ModelInfo]]:
         entries = [(p, m) for p in providers for m in p.models]
         ordered = self._sort(entries, policy, tokens_in, max_out)
         if not requested_model or requested_model == "auto":
-            return ordered
+            return self._mock_last(ordered)
         req_low = requested_model.lower()
+        # Exact model-id match first: ids like Groq's "openai/gpt-oss-20b"
+        # contain another provider's name as prefix and must not be routed
+        # to that provider by the head-match below.
+        exact_any = [e for e in ordered if e[1].id.lower() == req_low]
+        if exact_any:
+            return exact_any + [e for e in ordered if e not in exact_any]
         head = req_low.split("/")[0]
         for p in providers:
             if p.name.lower() == head:
                 mine = [e for e in ordered if e[0] is p]
                 exact = [e for e in mine if e[1].id.lower() == req_low]
                 first = exact or mine
-                return first + [e for e in ordered if e not in first]
+                return first + self._mock_last([e for e in ordered if e not in first])
         exact = [e for e in ordered if e[1].id.lower() == req_low]
         if exact:
-            return exact + [e for e in ordered if e not in exact]
-        return ordered  # unknown model -> team policy (required contract)
+            return exact + self._mock_last([e for e in ordered if e not in exact])
+        return self._mock_last(ordered)  # unknown model -> team policy (required contract)
 
 
 # Backwards-compatible helper (Phase 1 signature).

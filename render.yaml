@@ -16,7 +16,9 @@ services:
       - key: ENABLE_EVAL_HOOKS
         value: "false"
       - key: TOMATO_MOCK_PROVIDER
-        value: "true"
+        # Production: real providers only (mock stays for local dev/tests;
+        # Router also demotes mock to last-resort for `auto` if enabled).
+        value: "false"
       # Secrets — set these in the Render dashboard, never commit values.
       - key: DATABASE_URL      # Neon Postgres connection string
         sync: false
