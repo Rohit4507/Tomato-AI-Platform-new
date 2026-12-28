@@ -90,6 +90,11 @@ def test_entity_fingerprint_amounts_negation_ids():
     assert "id:ord12345" in entities("order ORD-12345 status?")
     assert "pct:500" in entities("discount 5% today") or \
         "pct:500" == next(iter(entities("discount 5% today")))
+    # prefix antonyms + scope words must never collide with their base forms
+    assert entities("non-refundable item") != entities("refundable item")
+    assert entities("nonrefundable item") != entities("refundable item")
+    assert entities("unpaid invoice") != entities("paid invoice")
+    assert entities("above 500 rupees") != entities("below 500 rupees")
 
 
 # ------------------------------------------------------------------ HTTP helpers
@@ -222,6 +227,38 @@ def test_cache_negation_guard():
     chat(client, key, "I want to cancel my order")
     r = chat(client, key, "I do not want to cancel my order")
     assert r.headers["x-tomato-cache"] == "miss"
+    assert cap.calls == 2
+
+
+def test_cache_non_prefix_and_scope_guard():
+    cap = CaptureProvider()
+    client = TestClient(make_app(cap))
+    # budgeted team: cache must default ON now (M4 reachable with {budget_inr})
+    key = make_team(client, budget_inr=100)
+    chat(client, key, "Is this item refundable?")
+    r = chat(client, key, "Is this item non-refundable?")
+    assert r.headers["x-tomato-cache"] == "miss"      # non- prefix antonym
+    assert cap.calls == 2
+    r = chat(client, key, "Is this item refundable?")
+    assert r.headers["x-tomato-cache"] == "hit_exact"  # default-on proven
+    assert cap.calls == 2
+    chat(client, key, "refund above 500 rupees limit?")
+    r = chat(client, key, "refund below 500 rupees limit?")
+    assert r.headers["x-tomato-cache"] == "miss"      # scope/antonym guard
+    assert cap.calls == 4
+
+
+def test_cache_header_off_bypasses():
+    cap = CaptureProvider()
+    client = TestClient(make_app(cap))
+    key = make_team(client)
+    chat(client, key, "how do I change my address?")
+    r = client.post("/v1/chat/completions",
+                    json={"model": "auto", "messages": [
+                        {"role": "user", "content": "how do I change my address?"}]},
+                    headers={"Authorization": f"Bearer {key}",
+                             "X-Tomato-Cache": "off"})
+    assert r.headers["x-tomato-cache"] == "bypass"
     assert cap.calls == 2
 
 

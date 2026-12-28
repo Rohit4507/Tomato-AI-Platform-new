@@ -1212,6 +1212,11 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         if ab_bucket:   # never serve bucket A's cached answer to bucket B
             route_key = f"{route_key}|ab={ab_bucket}"
         skip = skip_reason(provider_body, had_pii, chaos)
+        # Per-request cache opt-out (e.g. budget-exhaustion tests that repeat
+        # one prompt): X-Tomato-Cache: off|no-cache|bypass|disabled.
+        if skip is None and (request.headers.get("x-tomato-cache") or "").strip().lower() \
+                in ("off", "no-cache", "bypass", "disabled"):
+            skip = "header"
         cache_status = "bypass"
 
         # ---- semantic cache lookup (hit settles at 0) -----------------------

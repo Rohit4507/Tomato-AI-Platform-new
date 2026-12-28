@@ -2,9 +2,34 @@
 Phase 1: passthrough with model rewrite + include_usage. Field whitelisting,
 thought-signature handling and buffered schema replay land in Phase 2/3."""
 import httpx
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from typing import AsyncIterator
 
 from .base import ModelInfo, Provider, ProviderError
+
+
+def _retry_after(value: str | None) -> float | None:
+    """Parse a Retry-After header (delta-seconds or HTTP-date).
+
+    Never raises — a malformed header must not mask the upstream error
+    itself (this helper is called while constructing a ProviderError).
+    """
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        pass
+    try:
+        when = parsedate_to_datetime(value)
+        if when is not None:
+            if when.tzinfo is None:
+                when = when.replace(tzinfo=timezone.utc)
+            return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+    except Exception:  # noqa: BLE001 - header parsing must never raise
+        pass
+    return None
 
 
 class OpenAICompatProvider(Provider):
@@ -36,9 +61,14 @@ class OpenAICompatProvider(Provider):
         except httpx.HTTPError as e:
             raise ProviderError(f"{self.name} transport error: {e}", 502) from e
         if resp.status_code != 200:
-            raise ProviderError(f"{self.name} HTTP {resp.status_code}: {resp.text[:300]}",
+            snippet = resp.content[:300].decode("utf-8", "ignore")
+            raise ProviderError(f"{self.name} HTTP {resp.status_code}: {snippet}",
                                 resp.status_code, retry_after=_retry_after(resp.headers.get("retry-after")))
-        return resp.json()
+        try:
+            return resp.json()
+        except ValueError as e:  # non-JSON 200 body: fail this attempt, not the request
+            snippet = resp.content[:200].decode("utf-8", "ignore")
+            raise ProviderError(f"{self.name} invalid JSON response: {snippet}", 502) from e
 
     async def stream(self, model: str, payload: dict) -> AsyncIterator[bytes]:
         try:

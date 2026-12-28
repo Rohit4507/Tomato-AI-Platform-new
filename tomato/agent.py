@@ -35,8 +35,16 @@ AGENT_SYSTEM = (
     "You are Tomato's refund assistant. Use lookup_order to check an order "
     "before acting. Use issue_refund only for eligible orders up to "
     "₹5,000. For larger amounts use escalate_to_human. If the customer "
-    "has not given an order id, ask for it."
+    "has not given an order id, ask for it — but only for refund/order "
+    "requests. If the customer asks a general question unrelated to "
+    "refunds or orders, just answer it helpfully and normally."
 )
+
+# Refund-intent words: a message with none of these (and no order id) is a
+# general question, not a refund request missing its order id.
+_REFUND_INTENT = re.compile(
+    r"\b(refund|return|replace|cancel|tracking|track|delivery|delivered|"
+    r"package|payment|invoice)\b", re.IGNORECASE)
 
 TOOL_DEFS = [
     {"type": "function", "function": {
@@ -156,7 +164,7 @@ class TurnRecord:
 @dataclass
 class ConversationResult:
     conversation_id: str
-    outcome: str            # refund_issued|escalated|rejected|needs_more_info|failed
+    outcome: str            # refund_issued|escalated|rejected|needs_more_info|answered|failed
     reply: str
     order_id: str | None = None
     order: dict | None = None
@@ -210,9 +218,10 @@ class RefundAgent:
         result = ConversationResult(conversation_id=conv_id, outcome="failed",
                                     reply="", order_id=hint, chaos=chaos)
         prompt_ref = self._prompt_ref(hint, user_message)
-        messages: list[dict] = []
-        if not prompt_ref:
-            messages.append({"role": "system", "content": AGENT_SYSTEM})
+        # Always send the agent system rules: with a prompt ref the gateway
+        # prepends the rendered template to this system message, so the
+        # general-question instruction applies on top of the refund prompt.
+        messages: list[dict] = [{"role": "system", "content": AGENT_SYSTEM}]
         messages.append({"role": "user", "content": user_message})
 
         looked_up: Order | None = None
@@ -301,6 +310,11 @@ class RefundAgent:
                 result.action_detail = "order not found"
                 result.reply = (f"I'm sorry, I couldn't find an order with id {hint}. "
                                 "Please double-check the order id.")
+            elif reply_text and not _REFUND_INTENT.search(user_message or ""):
+                # General question, not a refund request: keep the LLM's
+                # actual answer instead of demanding an order id.
+                result.outcome = "answered"
+                result.reply = reply_text
             else:
                 result.outcome = "needs_more_info"
                 result.reply = ("Could you please share your order id "
