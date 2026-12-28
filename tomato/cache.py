@@ -41,8 +41,21 @@ _CUR = {"₹": "INR", "rs": "INR", "rs.": "INR", "inr": "INR", "rupee": "INR",
 _NEGATIONS = {
     "not", "no", "never", "cannot", "can't", "cant", "don't", "dont", "won't",
     "wont", "isn't", "isnt", "aren't", "arent", "shouldn't", "shouldnt",
-    "without", "none", "neither", "nor", "hardly", "barely", "n't",
+    "without", "none", "neither", "nor", "hardly", "barely", "n't", "non",
     "mat", "mana", "nahin", "nahi",  # Hindi / Hinglish polarity words
+}
+# Words carrying a negating/opposite prefix (unpaid vs paid, ineligible vs
+# eligible): the whole word becomes a fingerprint token whenever a
+# recognizable prefix is present, so prefixed antonyms can never collide
+# with their base words ("non-refundable" tokenizes to non+refundable,
+# caught by neg:non; "nonrefundable"/"unpaid" are caught here).
+_PREFIXES = ("non", "anti", "un", "in", "im", "dis")
+# Directional / comparative / scope words: "above ₹500" must never serve
+# the cached answer for "below ₹500" even though amounts match.
+_SCOPE = {
+    "above", "below", "before", "after", "over", "under", "more", "less",
+    "increase", "increased", "decrease", "decreased", "inside", "outside",
+    "open", "closed", "eligible", "ineligible", "refundable", "paid",
 }
 _AMOUNT = re.compile(
     r"(?P<c1>₹|\$|rs\.?|inr|usd)?\s*"
@@ -96,6 +109,12 @@ def entities(text: str) -> frozenset[str]:
     for w in _WORD.findall(norm):
         if w in _NEGATIONS:
             out.add(f"neg:{w}")
+        if w in _SCOPE:
+            out.add(f"scope:{w}")
+        for pre in _PREFIXES:
+            if w.startswith(pre) and len(w) - len(pre) >= 4:
+                out.add(f"pfx:{w}")
+                break
     if re.search(r"[\u0900-\u097F]", text):   # Devanagari script present
         out.add("script:deva")
     return frozenset(out)

@@ -102,10 +102,11 @@ def make_eval_team(payload: dict) -> tuple[Team, str]:
         token_budget=token_budget,
         blocked_topics=[b.lower() for b in blocked],
         policy=policy,
-        # shen947 trick (adopted): a budget test repeats one prompt; if the
-        # cache served it for free the budget would never be spent. An
-        # explicit cache_enabled in the payload overrides this default.
-        cache_enabled=(budget_inr is None) if cache_enabled is None else cache_enabled,
+        # Cache defaults ON even for budgeted teams (M4 must be reachable
+        # with a plain {budget_inr} team). Budget-exhaustion tests that
+        # repeat one prompt can opt out per team (cache_enabled=false at
+        # creation) or per request (X-Tomato-Cache: off header).
+        cache_enabled=True if cache_enabled is None else cache_enabled,
         cache_threshold=float(cache_threshold) if cache_threshold is not None else None,
         cache_ttl_s=float(cache_ttl_s) if cache_ttl_s is not None else None,
         shadow_model=shadow_model,

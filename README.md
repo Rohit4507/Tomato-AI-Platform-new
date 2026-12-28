@@ -4,9 +4,10 @@ Internal OpenAI-compatible LLM gateway for Tomato's 40 product teams: routing, f
 budgets, semantic cache, guardrails, prompt registry, evals and async tracing — proven by a
 refund-resolution agent that only talks to LLMs through this gateway.
 
+**Plan:** [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) — phases, files, acceptance gates.
 **Status:** Phases 1–7 implemented (gateway core, routing/resilience, guardrails/cache/
 persistence, control plane/prompts/evals, refund agent, dashboard/shadow/A-B/MCP/load test,
-Redis-Streams durability + Render/Vercel deployment). 82 tests pass (`pytest -q`).
+Redis-Streams durability + Render/Vercel deployment). 84 tests pass (`pytest -q`).
 **Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md) — diagrams, data model, trade-offs.
 
 ## Live demo & test logins (works in incognito, no signup)
@@ -249,7 +250,7 @@ Adopted from the split-service reference deployment (pujari-shivaraj/gateway):
 | Metrics/traces APIs, shadow traffic, A/B routing | ✅ Implemented |
 | MCP server (`POST /mcp`, 6 read-only tools) + stdio shim | ✅ Implemented |
 | Reference refund agent (`lookup_order` / `issue_refund` / `escalate_to_human`, ₹5,000 policy) | ✅ Implemented |
-| Load test (`scripts/loadtest.py`, 50-way, gate PASS) + 82 pytest tests | ✅ Implemented |
+| Load test (`scripts/loadtest.py`, 50-way, gate PASS) + 84 pytest tests | ✅ Implemented |
 | Deployment: Docker Compose, Render blueprint (`render.yaml`), live Vercel demo | ✅ Implemented |
 | Multi-replica shared breaker state (authoritative) | ⚠️ Partial — snapshots published to Redis, not yet authoritative |
 | pgvector-persisted semantic vectors | ⚠️ Partial — schema targets pgvector image; vectors in-process in v1 |
@@ -299,7 +300,7 @@ implementation tool, under the author's direction:
   environment issues, deployed the live demo, and verified behaviour end-to-end
   (agent outcomes, dashboard, load test).
 - **Verification:** no AI-generated code was shipped untested — every phase was gated on
-  the pytest suite (82 tests passing) plus live smoke tests described in each phase
+  the pytest suite (84 tests passing) plus live smoke tests described in each phase
   section above. Limitations are documented honestly rather than hidden.
 - **Secrets:** no API keys or tokens were committed (`.env` is git-ignored; only
   `.env.example` with placeholders is tracked).
