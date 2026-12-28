@@ -41,6 +41,12 @@ class TraceRecord:
     prompt_preview: str = ""        # redacted, truncated
     prompt_id: str | None = None    # Phase 4: prompt registry
     prompt_version: int | None = None
+    # Ledger-before-call (Phase 9): a "pending" row is written BEFORE the
+    # provider call with the reserved (worst-case) estimate, then upserted
+    # to "settled" with actuals after the call. A crash in between leaves a
+    # pending row whose reserved cost is known spend — never unknown spend.
+    ledger_status: str = "settled"          # pending | settled
+    reserved_cost_micro_inr: int = 0        # estimate held before the call
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -53,6 +59,21 @@ class MemoryTraceStore:
         self._records: deque[TraceRecord] = deque(maxlen=capacity)
 
     async def write_batch(self, records: list[TraceRecord]) -> None:
+        # Upsert by request_id: a settled final record replaces its pending
+        # ledger row (same id), and stream redelivery stays idempotent.
+        # Within one batch the LAST record per id wins (pending then settled
+        # can arrive together when the pipeline batches writes).
+        seen: set[str] = set()
+        deduped = []
+        for r in reversed(records):
+            if r.request_id not in seen:
+                seen.add(r.request_id)
+                deduped.append(r)
+        records = list(reversed(deduped))
+        ids = {r.request_id for r in records}
+        if ids and any(r.request_id in ids for r in self._records):
+            kept = [r for r in self._records if r.request_id not in ids]
+            self._records = deque(kept, maxlen=self._records.maxlen)
         self._records.extend(records)
 
     async def count(self, team_id: str | None = None) -> int:
@@ -91,6 +112,32 @@ class MemoryTraceStore:
         recs = [r for r in self._records
                 if since_ts is None or r.ts >= since_ts]
         return summarize_records([r.to_dict() for r in recs])
+
+    async def ledger_summary(self, team_id: str | None = None,
+                             pending_limit: int = 50) -> dict:
+        """Ledger-before-call totals (Phase 9): settled actuals plus pending
+        reservations per team, and the pending rows themselves. Effective
+        spend = settled_micro_inr + pending_micro_inr."""
+        teams: dict[str, dict] = {}
+        pending: list[dict] = []
+        for r in reversed(self._records):
+            if team_id is not None and r.team_id != team_id:
+                continue
+            g = teams.setdefault(r.team_id, {
+                "settled_micro_inr": 0, "pending_micro_inr": 0,
+                "settled_count": 0, "pending_count": 0, "settled_tokens": 0})
+            if r.ledger_status == "pending":
+                g["pending_micro_inr"] += int(r.reserved_cost_micro_inr or 0)
+                g["pending_count"] += 1
+                if len(pending) < pending_limit:
+                    pending.append(r.to_dict())
+            else:
+                g["settled_micro_inr"] += int(r.cost_micro_inr or 0)
+                g["settled_count"] += 1
+                g["settled_tokens"] += int(r.total_tokens or 0)
+        for g in teams.values():
+            g["effective_micro_inr"] = g["settled_micro_inr"] + g["pending_micro_inr"]
+        return {"teams": teams, "pending": pending}
 
 
 def percentile(sorted_vals: list, q: float):

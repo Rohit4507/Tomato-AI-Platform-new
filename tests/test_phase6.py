@@ -1,4 +1,5 @@
 """Phase 6: metrics/traces APIs, shadow, A/B routing, MCP, admin UI, loadtest math."""
+import os
 import asyncio
 import copy
 import importlib.util
@@ -294,7 +295,8 @@ def test_admin_console_aggregate():
 
 
 # -------------------------------------------------------------------- Postgres
-PG_DSN = "host=/tmp port=5433 user=postgres dbname=postgres"
+PG_DSN = os.environ.get("TOMATO_TEST_PG_DSN",
+                      "host=/tmp port=5433 user=postgres dbname=postgres")
 
 
 def _pg_available() -> bool:
