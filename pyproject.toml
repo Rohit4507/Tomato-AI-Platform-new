@@ -9,3 +9,11 @@ dependencies = ["fastapi>=0.115,<1.0", "uvicorn[standard]>=0.30,<1.0", "httpx>=0
 
 [tool.vercel]
 entrypoint = "tomato.main:app"
+
+[tool.pytest.ini_options]
+# Bare `pytest` (CI console script) does not put the repo root on sys.path,
+# so `import tomato...` failed collection with ModuleNotFoundError.
+# pythonpath makes the suite runnable identically via `pytest` and
+# `python -m pytest` from anywhere.
+pythonpath = ["."]
+testpaths = ["tests"]

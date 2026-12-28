@@ -191,3 +191,54 @@ async def read_shared_breakers(client, key: str = BREAKERS_KEY) -> dict:
         return d.get("breakers", {}) if isinstance(d, dict) else {}
     except Exception:  # noqa: BLE001
         return {}
+
+
+# --------------------------------------------------------------------------
+# Phase 9: Redis-authoritative breaker probe claims
+# --------------------------------------------------------------------------
+_RELEASE_PROBE_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
+class RedisProbeBackend:
+    """Cluster-wide half-open probe lease over sync Redis (Phase 9).
+
+    Exactly one replica may probe a half-open provider at a time: the
+    claim is `SET tomato:probe:{provider} <token> NX EX <ttl>` (atomic),
+    released by the probing replica when it records a verdict (or by
+    release() on non-health failures), and auto-expires if the prober
+    crashes. Sync client: called only on half-open transitions (rare),
+    never on the closed hot path; short socket timeouts keep a Redis
+    hiccup from stalling admission.
+    """
+
+    def __init__(self, redis_url: str | None = None, client=None,
+                 ttl_s: int = 70):
+        self._url = redis_url
+        self._client = client
+        self._client_owned = False
+        self._ttl_s = int(ttl_s)
+
+    def _redis(self):
+        if self._client is None:
+            import redis as sync_redis
+            self._client = sync_redis.Redis.from_url(
+                self._url, decode_responses=True,
+                socket_connect_timeout=0.5, socket_timeout=0.5)
+            self._client_owned = True
+        return self._client
+
+    def claim_probe(self, name: str, token: str) -> bool:
+        return bool(self._redis().set(f"tomato:probe:{name}", token,
+                                      nx=True, ex=self._ttl_s))
+
+    def release_probe(self, name: str, token: str) -> None:
+        try:
+            self._redis().eval(_RELEASE_PROBE_LUA, 1,
+                               f"tomato:probe:{name}", token)
+        except Exception:  # noqa: BLE001 — lease TTL is the backstop
+            pass

@@ -23,6 +23,7 @@ embeddings API when configured.
 """
 import asyncio
 import hashlib
+import logging
 import json
 import math
 import re
@@ -30,6 +31,8 @@ import time
 from dataclasses import dataclass, field
 
 from .pii import normalize_digits
+
+log = logging.getLogger("tomato.cache")
 
 # --------------------------------------------------------------------------
 # entity fingerprint
@@ -278,7 +281,8 @@ class _TeamStats:
 class SemanticCache:
     def __init__(self, embedder, default_ttl_s: float = 3600,
                  default_threshold: float = 0.92, max_per_namespace: int = 5000,
-                 clock=time.time, max_embed_inflight: int = 2):
+                 clock=time.time, max_embed_inflight: int = 2,
+                 persistence=None):
         self.embedder = embedder
         self.default_ttl_s = default_ttl_s
         self.default_threshold = default_threshold
@@ -290,6 +294,11 @@ class SemanticCache:
         # skip straight to the provider (exact hits unaffected) — overhead
         # stays bounded, and stats().embed_skipped proves it happened.
         self.max_embed_inflight = max(1, int(max_embed_inflight))
+        # Optional write-through persistence (Phase 9, pgstore.
+        # PostgresCachePersistence): entries survive restarts and are
+        # hydrated back into this in-memory index at startup. Lookup hot
+        # path is unchanged — persistence only runs on store/load.
+        self.persistence = persistence
         self._embed_inflight = 0
         self._clock = clock
         self._exact: dict[tuple[str, str], dict[str, CacheEntry]] = {}
@@ -376,6 +385,49 @@ class SemanticCache:
             victim = vecs.pop(0)
             bucket.pop(victim.key, None)
         self._stat(team_id).stores += 1
+        if self.persistence is not None:
+            try:
+                await asyncio.to_thread(self.persistence.save, {
+                    "team_id": team_id, "route_key": route_key, "exact_key": key,
+                    "fingerprint": entry.fp, "vector": entry.vector,
+                    "response": entry.response, "created_at": entry.created_at,
+                    "ttl_s": entry.ttl_s})
+            except Exception as e:  # noqa: BLE001 — persistence must never fail a response
+                log.warning("cache persistence save failed (non-fatal): %s", e)
+
+    async def load_persisted(self) -> int:
+        """Hydrate in-memory indexes from the persistent store (Phase 9).
+        Expired entries are skipped; per-namespace cap evicts oldest first.
+        Returns the number of live entries loaded."""
+        if self.persistence is None:
+            return 0
+        records = await asyncio.to_thread(self.persistence.load_all)
+        loaded = 0
+        for rec in records or []:
+            try:
+                entry = CacheEntry(
+                    key=rec["exact_key"], fp=rec.get("fingerprint", ""),
+                    vector=rec.get("vector"), response=rec["response"],
+                    created_at=float(rec["created_at"]), ttl_s=float(rec.get("ttl_s") or 3600))
+            except Exception:  # noqa: BLE001 — one bad row must not block boot hydration
+                continue
+            if not self._live(entry):
+                continue
+            ns = (rec["team_id"], rec["route_key"])
+            bucket = self._exact.setdefault(ns, {})
+            old = bucket.get(entry.key)
+            if old is not None and old in self._vectors.get(ns, []):
+                self._vectors[ns].remove(old)
+            bucket[entry.key] = entry
+            vecs = self._vectors.setdefault(ns, [])
+            vecs.append(entry)
+            while len(vecs) > self.max_per_namespace:
+                victim = vecs.pop(0)
+                bucket.pop(victim.key, None)
+            loaded += 1
+        if loaded:
+            log.info("semantic cache hydrated %s persisted entries", loaded)
+        return loaded
 
     def note_bypass(self, team_id: str, reason: str) -> None:
         st = self._stat(team_id)
