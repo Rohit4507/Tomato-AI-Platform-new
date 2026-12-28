@@ -4,7 +4,6 @@ Internal OpenAI-compatible LLM gateway for Tomato's 40 product teams: routing, f
 budgets, semantic cache, guardrails, prompt registry, evals and async tracing — proven by a
 refund-resolution agent that only talks to LLMs through this gateway.
 
-**Plan:** [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) — phases, files, acceptance gates.
 **Status:** Phases 1–7 implemented (gateway core, routing/resilience, guardrails/cache/
 persistence, control plane/prompts/evals, refund agent, dashboard/shadow/A-B/MCP/load test,
 Redis-Streams durability + Render/Vercel deployment). 84 tests pass (`pytest -q`).
