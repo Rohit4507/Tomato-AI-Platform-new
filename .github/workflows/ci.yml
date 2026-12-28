@@ -22,4 +22,9 @@ jobs:
       - name: Byte-compile all modules
         run: python -m compileall -q tomato scripts tests
       - name: Run test suite
-        run: pytest -q
+        # python -m + pyproject pythonpath: bare pytest misses repo-root imports.
+        # Hash embedder: CI must not download the FastEmbed model at import;
+        # tests that need an embedder select it explicitly.
+        run: python -m pytest -q
+        env:
+          TOMATO_EMBEDDER: hash
