@@ -141,7 +141,13 @@ def _summarize(results: list[dict]) -> dict:
                     "accuracy": round(g["passed"] / g["scored"], 4) if g["scored"] else None,
                     "avg_latency_ms": round(sum(lat) / len(lat), 1),
                     "p95_latency_ms": p95,
-                    "avg_cost_micro_inr": round(g["total_cost_micro_inr"] / cells, 1) if cells else 0})
+                    "avg_cost_micro_inr": round(g["total_cost_micro_inr"] / cells, 1) if cells else 0,
+                    # Cost per *correct* answer (idea adopted from a
+                    # competitor's eval reports): the number that decides
+                    # "which model is actually cheaper for this prompt" —
+                    # a cheap model that is usually wrong costs more.
+                    "cost_per_correct_micro_inr":
+                        round(g["total_cost_micro_inr"] / g["passed"], 1) if g["passed"] else None})
     return {"by_prompt_model": out,
             "totals": {"cells": len(results),
                        "passed": sum(1 for c in results if c.get("passed")),
