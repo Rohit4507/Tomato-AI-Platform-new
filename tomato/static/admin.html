@@ -314,14 +314,14 @@
       <div><h1>Settings</h1><p class="sub">Console access and gateway system information.</p></div>
       <div class="cards">
         <div class="box card-pad"><h3>Admin access</h3>
-          <p class="sub" style="margin:8px 0 14px">Token is sent as <span class="mono">Authorization: Bearer …</span> to /admin/* and /mcp. Stored only in this browser.</p>
+          <p class="sub" style="margin:8px 0 14px">Token is sent as <span class="mono">Authorization: Bearer …</span> to /admin/* and /mcp. Stored only in this browser. The read-only judge token (<span class="mono">JUDGE_TOKEN</span>) can browse everything but cannot change anything.</p>
           <label>Admin token<input id="setAdmin" type="password" placeholder="dev-admin-token"></label>
           <div class="actions" style="margin-top:14px"><button class="dark" id="setAdminSave"></button></div></div>
         <div class="box card-pad"><h3>System</h3><div class="kv" id="sysInfo" style="margin-top:12px"></div></div>
         <div class="box card-pad"><h3>MCP server</h3>
           <p class="sub" style="margin:8px 0 12px"><span class="mono">POST /mcp</span> (admin token) — read-only aggregate tools for AI assistants:</p>
           <p class="mono" style="line-height:1.9">top_spending_team · team_spend<br>error_rate · provider_health<br>cache_stats · recent_traces</p>
-          <p class="sub" style="margin-top:10px">Stdio shim: <span class="mono">scripts/mcp_stdio.py</span></p></div>
+          <p class="sub" style="margin-top:10px">Stdio shim: <span class="mono">scripts/mcp_stdio.py</span>. The judge token works here too (tools are read-only).</p></div>
         <div class="box card-pad"><h3>API docs</h3>
           <p class="sub" style="margin:8px 0 14px">Interactive OpenAPI (Swagger) for every gateway and admin endpoint.</p>
           <div class="actions"><a href="/docs" target="_blank" rel="noopener"><button class="dark">Open API docs</button></a></div></div>
@@ -414,6 +414,7 @@ async function api(path, opts={}) {
   const r = await fetch(path, Object.assign({}, opts, {headers}));
   const text = await r.text(); let data; try { data = JSON.parse(text); } catch { data = {raw:text}; }
   if (r.status === 401) { openTokenModal(); throw new Error("invalid or missing admin token"); }
+  if (r.status === 403) { throw new Error("read-only judge token: changes are disabled (use the admin token)"); }
   if (!r.ok) throw new Error((data.error && data.error.message) || ("HTTP " + r.status));
   return data;
 }
@@ -431,7 +432,7 @@ function closeModal(){ $("modal").classList.remove("open"); }
 $("modalClose").onclick = closeModal;
 $("modal").onclick = e => { if (e.target.id === "modal") closeModal(); };
 function openTokenModal(){
-  openModal("Admin access", `<p class="sub" style="margin-bottom:12px">Enter the gateway admin token (your <span class="mono">ADMIN_TOKEN</span>) to continue.</p>
+  openModal("Admin access", `<p class="sub" style="margin-bottom:12px">Enter the gateway admin token (your <span class="mono">ADMIN_TOKEN</span>) to continue. Judges: the read-only judge token (<span class="mono">JUDGE_TOKEN</span>, e.g. <span class="mono">judge-demo-ro</span> on the public demo) opens everything in view-only mode.</p>
     <label>Admin token<input id="tokInput" type="password" placeholder="dev-admin-token" style="width:100%"></label>
     <div class="form-actions"><button id="tokCancel">Cancel</button><button class="dark" id="tokSave">Connect</button></div>`);
   $("tokCancel").onclick = closeModal;

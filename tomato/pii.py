@@ -98,6 +98,88 @@ def _card_ok(m: re.Match) -> bool:
     return 13 <= len(digits) <= 19 and _luhn_valid(digits)
 
 
+# Spoken-aloud digits (idea adopted from a competitor gateway, rewritten
+# here): "nau aath saat ..." / "nine eight seven ..." / Devanagari number
+# *words* (not digits) spelling out a phone number. Conservative by design:
+# only a full 10-digit sequence (>=7 tokens, allowing "double" repeats)
+# whose digits form a valid Indian mobile is redacted — ordinary counting
+# talk ("one two three") is far below that bar.
+_SPOKEN_DIGITS = {
+    "zero": "0", "shunya": "0", "sunna": "0", "oh": "0",
+    "one": "1", "ek": "1",
+    "two": "2", "do": "2",
+    "three": "3", "teen": "3",
+    "four": "4", "chaar": "4", "char": "4",
+    "five": "5", "paanch": "5", "panch": "5",
+    "six": "6", "chhe": "6", "cheh": "6",
+    "seven": "7", "saat": "7", "sath": "7",
+    "eight": "8", "aath": "8", "ath": "8",
+    "nine": "9", "nau": "9",
+    "\u090f\u0915": "1", "\u0926\u094b": "2", "\u0924\u0940\u0928": "3",
+    "\u091a\u093e\u0930": "4", "\u092a\u093e\u0901\u091a": "5",
+    "\u092a\u0902\u091a": "5", "\u091b\u0939": "6", "\u0938\u093e\u0924": "7",
+    "\u0906\u0920": "8", "\u0928\u094c": "9", "\u0936\u0942\u0928\u094d\u092f": "0",
+}
+_SPOKEN_TOKEN = re.compile(r"[A-Za-z]+|[\u0900-\u097F]+")
+_SPOKEN_GAP = re.compile(r"[\s,\-]*")
+
+
+def _spoken_phone_candidates(norm: str):
+    """Yield (start, end) spans of spoken 10-digit mobile numbers."""
+    toks = [(m.group(0).lower(), m.start(), m.end())
+            for m in _SPOKEN_TOKEN.finditer(norm)]
+    out = []
+    i = 0
+    while i < len(toks):
+        digits: list[str] = []
+        j = i
+        start = end = None
+        while j < len(toks):
+            word, s, e = toks[j]
+            prev_end = toks[j - 1][2] if j > i else s
+            if j > i and not _SPOKEN_GAP.fullmatch(norm[prev_end:s]):
+                break
+            if word == "double" and j + 1 < len(toks) and toks[j + 1][0] in _SPOKEN_DIGITS:
+                d = _SPOKEN_DIGITS[toks[j + 1][0]]
+                digits += [d, d]
+                if start is None:
+                    start = s
+                end = toks[j + 1][2]
+                j += 2
+                continue
+            if word not in _SPOKEN_DIGITS:
+                break
+            digits.append(_SPOKEN_DIGITS[word])
+            if start is None:
+                start = s
+            end = e
+            j += 1
+        ds = "".join(digits)
+        core = ds[2:] if len(ds) == 12 and ds.startswith("91") else ds
+        core = core[1:] if len(core) == 11 and core.startswith("0") else core
+        if len(core) == 10 and core[0] in "6789" and start is not None:
+            out.append((start, end))
+            i = j
+        else:
+            i += 1
+    return out
+
+
+# Spoken email: "rahul dot kumar at gmail dot com" (idea adopted, rewritten).
+_SPOKEN_EMAIL = re.compile(
+    r"\b[A-Za-z0-9]+(?:\s+(?:dot|\.)\s*[A-Za-z0-9]+)*\s+at\s+"
+    r"[A-Za-z0-9]+(?:\s+(?:dot|\.)\s*[A-Za-z0-9]+)+\b", re.IGNORECASE)
+
+
+def _spoken_email_ok(m: re.Match) -> bool:
+    words = m.group(0).lower().split()
+    if "at" not in words:
+        return False
+    domain = words[words.index("at") + 1:]
+    tld = domain[-1] if domain else ""
+    return "dot" in domain and tld.isalpha() and 2 <= len(tld) <= 4
+
+
 def _phone_ok(m: re.Match) -> bool:
     digits = re.sub(r"\D", "", m.group(0))
     if digits.startswith("91") and len(digits) == 12:
@@ -129,6 +211,11 @@ def find_pii(text: str) -> list[tuple[int, int, str]]:
                 continue
             candidates.append((m.start(), prio, -(m.end() - m.start()),
                                m.end(), typ))
+    for s, e in _spoken_phone_candidates(norm):
+        candidates.append((s, 1, -(e - s), e, "PHONE"))
+    for m in _SPOKEN_EMAIL.finditer(norm):
+        if _spoken_email_ok(m):
+            candidates.append((m.start(), 1, -(m.end() - m.start()), m.end(), "EMAIL"))
     candidates.sort()
     accepted: list[tuple[int, int, str]] = []
     occupied_end = -1

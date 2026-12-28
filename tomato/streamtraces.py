@@ -46,6 +46,7 @@ class RedisStreamTracePipeline:
         self.written = 0
         self._pending: set = set()
         self._task: asyncio.Task | None = None
+        self._stopping = False
 
     def _redis(self):
         if self._client is None:
@@ -93,12 +94,22 @@ class RedisStreamTracePipeline:
         self._task = asyncio.create_task(self._consume())
 
     async def stop(self) -> None:
+        # Ask the consumer loop to exit at its next poll boundary first:
+        # cancelling a task blocked in XREADGROUP does NOT reliably
+        # interrupt it (redis-py/fakeredis may keep the blocked read alive
+        # indefinitely — observed hang in stop() with modern fakeredis).
+        # Grace-wait, then cancel as a fallback, and never hang shutdown.
+        self._stopping = True
         if self._task is not None:
-            self._task.cancel()
+            task = self._task
             try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+                await asyncio.wait_for(asyncio.shield(task), timeout=3.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+                except Exception:  # noqa: BLE001 — shutdown must not hang
+                    pass
             self._task = None
         if self._pending:
             await asyncio.gather(*list(self._pending), return_exceptions=True)
@@ -124,7 +135,7 @@ class RedisStreamTracePipeline:
 
     async def _consume(self) -> None:
         r = self._redis()
-        while True:
+        while not self._stopping:
             try:
                 res = await r.xreadgroup(self.group, self._consumer,
                                          {self.stream: ">"},
