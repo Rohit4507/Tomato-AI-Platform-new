@@ -458,6 +458,25 @@ class PostgresTraceStore:
                        for r in conn.execute(pend_sql, pend_params).fetchall()]
         return {"teams": teams, "pending": pending}
 
+    def _sweep_sync(self, older_than_s, now) -> int:
+        cutoff = now - older_than_s
+        with _connect(self._dsn) as conn:
+            cur = conn.execute(
+                "UPDATE traces SET ledger_status='settled', "
+                "cost_micro_inr=reserved_cost_micro_inr "
+                "WHERE ledger_status='pending' AND ts < %s", (cutoff,))
+            n = cur.rowcount
+            conn.commit()
+        return int(n or 0)
+
+    async def sweep_orphans(self, older_than_s: float = 120.0,
+                            now: float | None = None) -> int:
+        """Settle stale pending rows at their reserved estimate
+        (Phase 9.1 orphan sweep; see tomato/ledger.py)."""
+        return await asyncio.to_thread(
+            self._sweep_sync, older_than_s,
+            time.time() if now is None else now)
+
     async def ledger_summary(self, team_id: str | None = None,
                              pending_limit: int = 50) -> dict:
         return await asyncio.to_thread(self._ledger_sync, team_id, pending_limit)
@@ -826,6 +845,7 @@ CREATE TABLE IF NOT EXISTS cache_entries (
     route_key TEXT NOT NULL,
     exact_key TEXT NOT NULL,
     fingerprint TEXT NOT NULL DEFAULT '',
+    embedder TEXT NOT NULL DEFAULT '',
     embedding vector(384),
     embedding_json JSONB,
     response JSONB NOT NULL,
@@ -840,6 +860,7 @@ CREATE TABLE IF NOT EXISTS cache_entries (
     route_key TEXT NOT NULL,
     exact_key TEXT NOT NULL,
     fingerprint TEXT NOT NULL DEFAULT '',
+    embedder TEXT NOT NULL DEFAULT '',
     embedding_json JSONB,
     response JSONB NOT NULL,
     created_at DOUBLE PRECISION NOT NULL,
@@ -880,6 +901,13 @@ class PostgresCachePersistence:
                 conn.execute(_CACHE_DDL_PLAIN)
                 conn.commit()
                 self._has_vector = False
+            try:  # Phase 9.1: embedder dim/name safety on existing tables
+                conn.execute("ALTER TABLE cache_entries ADD COLUMN IF NOT EXISTS "
+                             "embedder TEXT NOT NULL DEFAULT ''")
+                conn.commit()
+            except Exception as e:  # noqa: BLE001
+                conn.rollback()
+                log.warning("cache embedder column migration skipped: %s", e)
             if self._has_vector:
                 try:
                     conn.execute(_CACHE_VEC_IDX)
@@ -899,26 +927,27 @@ class PostgresCachePersistence:
                 vec_json = _jdumps(vec)
         if self._has_vector:
             sql = ("INSERT INTO cache_entries (team_id, route_key, exact_key, "
-                   "fingerprint, embedding, embedding_json, response, created_at, ttl_s) "
-                   "VALUES (%s,%s,%s,%s,%s::vector,%s::jsonb,%s::jsonb,%s,%s) "
+                   "fingerprint, embedder, embedding, embedding_json, response, created_at, ttl_s) "
+                   "VALUES (%s,%s,%s,%s,%s,%s::vector,%s::jsonb,%s::jsonb,%s,%s) "
                    "ON CONFLICT (team_id, route_key, exact_key) DO UPDATE SET "
-                   "fingerprint=EXCLUDED.fingerprint, embedding=EXCLUDED.embedding, "
+                   "fingerprint=EXCLUDED.fingerprint, embedder=EXCLUDED.embedder, "
+                   "embedding=EXCLUDED.embedding, "
                    "embedding_json=EXCLUDED.embedding_json, response=EXCLUDED.response, "
                    "created_at=EXCLUDED.created_at, ttl_s=EXCLUDED.ttl_s")
             params = (rec["team_id"], rec["route_key"], rec["exact_key"],
-                      rec.get("fingerprint", ""), vec_txt, vec_json,
+                      rec.get("fingerprint", ""), rec.get("embedder", ""), vec_txt, vec_json,
                       _jdumps(rec["response"]), float(rec["created_at"]),
                       float(rec.get("ttl_s") or 3600))
         else:
             sql = ("INSERT INTO cache_entries (team_id, route_key, exact_key, "
-                   "fingerprint, embedding_json, response, created_at, ttl_s) "
-                   "VALUES (%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s,%s) "
+                   "fingerprint, embedder, embedding_json, response, created_at, ttl_s) "
+                   "VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s,%s) "
                    "ON CONFLICT (team_id, route_key, exact_key) DO UPDATE SET "
-                   "fingerprint=EXCLUDED.fingerprint, "
+                   "fingerprint=EXCLUDED.fingerprint, embedder=EXCLUDED.embedder, "
                    "embedding_json=EXCLUDED.embedding_json, response=EXCLUDED.response, "
                    "created_at=EXCLUDED.created_at, ttl_s=EXCLUDED.ttl_s")
             params = (rec["team_id"], rec["route_key"], rec["exact_key"],
-                      rec.get("fingerprint", ""), vec_json,
+                      rec.get("fingerprint", ""), rec.get("embedder", ""), vec_json,
                       _jdumps(rec["response"]), float(rec["created_at"]),
                       float(rec.get("ttl_s") or 3600))
         with _connect(self._dsn) as conn:
@@ -927,7 +956,7 @@ class PostgresCachePersistence:
 
     def load_all(self) -> list[dict]:
         cols = ("team_id, route_key, exact_key, fingerprint, "
-                "embedding_json, response, created_at, ttl_s")
+                "embedding_json, response, created_at, ttl_s, embedder")
         with _connect(self._dsn) as conn:
             try:  # prune expired rows opportunistically
                 conn.execute(
@@ -946,14 +975,16 @@ class PostgresCachePersistence:
         out = []
         for r in rows:
             team_id, route_key, exact_key, fp, emb_json, resp, created, ttl = r[:8]
+            emb_name = r[8] if len(r) > 8 else ""
             vec = None
             if emb_json:
                 vec = [float(x) for x in emb_json]
-            elif len(r) > 8 and r[8]:
-                txt = r[8].strip().lstrip("[").rstrip("]")
+            elif len(r) > 9 and r[9]:
+                txt = r[9].strip().lstrip("[").rstrip("]")
                 vec = [float(x) for x in txt.split(",")] if txt else None
             out.append({"team_id": _s(team_id), "route_key": _s(route_key),
                         "exact_key": _s(exact_key), "fingerprint": _s(fp),
+                        "embedder": _s(emb_name) if emb_name else "",
                         "vector": vec, "response": resp,
                         "created_at": float(created), "ttl_s": float(ttl)})
         return out

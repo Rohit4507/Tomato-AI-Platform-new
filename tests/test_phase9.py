@@ -468,3 +468,151 @@ def test_postgres_cache_persistence_roundtrip():
         assert [r for r in cp.load_all() if r["team_id"] == team] == []
     finally:
         cp.delete(team, "auto", "exact-9")
+
+
+# ------------------------------------------------------------- Phase 9.1 extras
+def test_ledger_sweep_settles_stale_pending_at_estimate():
+    store = MemoryTraceStore()
+    run(store.write_batch([
+        TraceRecord(request_id="orphan", team_id="t1", ts=time.time() - 3600,
+                    status=0, ledger_status="pending",
+                    reserved_cost_micro_inr=900, prompt_tokens=40),
+        TraceRecord(request_id="young", team_id="t1", status=0,
+                    ledger_status="pending", reserved_cost_micro_inr=300)]))
+    assert run(store.sweep_orphans(120.0)) == 1
+    agg = run(store.ledger_summary(team_id="t1"))["teams"]["t1"]
+    assert agg["pending_micro_inr"] == 300 and agg["pending_count"] == 1
+    assert agg["settled_micro_inr"] == 900          # orphan settled at estimate
+    recs = run(store.query(limit=5, request_id="orphan"))
+    assert recs[0]["ledger_status"] == "settled"
+    assert recs[0]["cost_micro_inr"] == 900
+    assert run(store.sweep_orphans(120.0)) == 0     # idempotent
+
+
+def test_admin_rebuild_sweeps_orphans_then_seeds():
+    tstore = MemoryTraceStore()
+    run(tstore.write_batch([TraceRecord(
+        request_id="orphan-admin", team_id="team-orphan", ts=time.time() - 3600,
+        status=0, ledger_status="pending", reserved_cost_micro_inr=1234)]))
+    _app, client = make_client(trace_store=tstore)
+    r = client.post("/admin/ledger/rebuild", headers=ADMIN)
+    assert r.status_code == 200, r.text
+    rep = r.json()["rebuild"]
+    assert rep["orphaned_swept"] == 1
+    assert rep["seeded"] == {"team-orphan": 1234}
+
+
+def test_enqueue_awaited_writes_stream_immediately():
+    fake_aioredis = pytest.importorskip("fakeredis.aioredis")
+    from tomato.streamtraces import RedisStreamTracePipeline
+
+    async def go():
+        client = fake_aioredis.FakeRedis(decode_responses=True)
+        pipe = RedisStreamTracePipeline(MemoryTraceStore(), client=client)
+        # durable BEFORE return — no worker start needed, entry already on stream
+        await pipe.enqueue_awaited(TraceRecord(
+            request_id="intent-1", team_id="t1", status=0,
+            ledger_status="pending", reserved_cost_micro_inr=500))
+        assert await client.xlen("tomato:traces") == 1
+    run(go())
+
+
+def test_breaker_probe_backend_exclusive_across_backends():
+    fakeredis = pytest.importorskip("fakeredis")
+    from tomato.streamtraces import RedisProbeBackend
+    server = fakeredis.FakeServer()
+    a = RedisProbeBackend(client=fakeredis.FakeRedis(server=server, decode_responses=True))
+    b = RedisProbeBackend(client=fakeredis.FakeRedis(server=server, decode_responses=True))
+    assert a.claim_probe("prov", "token-a") is True
+    assert b.claim_probe("prov", "token-b") is False   # cluster-wide single probe
+    a.release_probe("prov", "token-a")
+    assert b.claim_probe("prov", "token-b") is True    # lease freed -> B may probe
+
+
+def test_breaker_cluster_single_probe_two_instances():
+    """Spec acceptance test: two BreakerSets on one (fake) Redis — a trip on
+    one is visible on the other, and only one half-open probe goes out."""
+    fake_aioredis = pytest.importorskip("fakeredis.aioredis")
+    fakeredis = pytest.importorskip("fakeredis")
+    from tomato.breaker import BreakerSet
+    from tomato.streamtraces import (RedisProbeBackend, publish_breakers,
+                                    read_shared_breakers)
+
+    async def go():
+        server = fakeredis.FakeServer()
+        client_a = fake_aioredis.FakeRedis(server=server, decode_responses=True)
+        backend_a = RedisProbeBackend(
+            client=fakeredis.FakeRedis(server=server, decode_responses=True))
+        backend_b = RedisProbeBackend(
+            client=fakeredis.FakeRedis(server=server, decode_responses=True))
+        clock_a, clock_b = FakeClock(), FakeClock()
+        set_a = BreakerSet(clock=clock_a, backend=backend_a)
+        set_b = BreakerSet(clock=clock_b, backend=backend_b)
+        br_a = set_a.get("prov")
+        for _ in range(5):
+            br_a.record(False)
+        assert br_a.snapshot()["state"] == "open"
+        assert await publish_breakers(client_a, set_a.snapshots())
+        assert set_b.apply_shared(await read_shared_breakers(client_a)) >= 1
+        br_b = set_b.get("prov")
+        assert br_b.snapshot()["state"] == "open"      # trip visible cluster-wide
+        clock_a.advance(31)
+        clock_b.advance(31)                            # both half-open eligible
+        assert br_a.allow() is True                    # A wins the ONE probe lease
+        assert br_b.allow() is False                   # B must not probe concurrently
+        br_a.record(True)                              # probe verdict frees the lease
+        assert br_b.allow() is True                    # now B may probe
+    run(go())
+
+
+def test_cache_hydrate_embedder_mismatch_exact_only():
+    async def go():
+        fake = FakePersistence()
+        c1 = SemanticCache(HashEmbedder(), persistence=fake)
+        await c1.store("t1", "auto", "mismatch probe prompt 9090", BODY,
+                       dict(RESP), ttl_s=3600)
+        assert fake.saved[0].get("embedder")           # recorded at store time
+        fake.saved[0]["embedder"] = "some-other-embedder"   # foreign vectors
+        c2 = SemanticCache(HashEmbedder(), persistence=fake)
+        assert await c2.load_persisted() == 1
+        # exact hit still works (embedder-independent)…
+        status, _ = await c2.lookup("t1", "auto", "mismatch probe prompt 9090", BODY)
+        assert status == "hit_exact"
+        # …but the foreign vector never enters the semantic index
+        assert not c2._vectors.get(("t1", "auto"))
+        status, _ = await c2.lookup("t1", "auto", "mismatch probe prompt 9091", BODY)
+        assert status == "miss"
+    run(go())
+
+
+def test_cache_persist_off_flag_disables_persistence():
+    _app, client = make_client(
+        cache_persist="off",
+        database_url="host=/nonexistent-dir-xyz port=5439 user=x dbname=y")
+    assert client.get("/health").json()["cache_persistence"] is False
+
+
+@pytest.mark.skipif(not _pg_available(), reason="local Postgres not running")
+def test_postgres_sweep_orphans_settles_at_reserved():
+    from tomato.pgstore import PostgresTraceStore
+    ts = PostgresTraceStore(PG_DSN)
+    ts.ensure_schema()
+    tag = uuid.uuid4().hex[:8]
+    team = f"team-{tag}"
+    old_id, young_id = f"phase9-{tag}-orphan", f"phase9-{tag}-young"
+    try:
+        run(ts.write_batch([
+            TraceRecord(request_id=old_id, team_id=team, ts=time.time() - 3600,
+                        status=0, ledger_status="pending",
+                        reserved_cost_micro_inr=900),
+            TraceRecord(request_id=young_id, team_id=team, status=0,
+                        ledger_status="pending", reserved_cost_micro_inr=300)]))
+        assert run(ts.sweep_orphans(120.0)) >= 1
+        agg = run(ts.ledger_summary(team_id=team))["teams"][team]
+        assert agg["pending_micro_inr"] == 300 and agg["pending_count"] == 1
+        assert agg["settled_micro_inr"] == 900
+    finally:
+        import psycopg
+        with psycopg.connect(PG_DSN) as c:
+            c.execute("DELETE FROM traces WHERE request_id IN (%s,%s)", (old_id, young_id))
+            c.commit()

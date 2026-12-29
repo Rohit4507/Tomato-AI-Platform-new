@@ -82,6 +82,18 @@ class RedisStreamTracePipeline:
         task.add_done_callback(self._pending.discard)
         return True
 
+    async def enqueue_awaited(self, record: TraceRecord) -> None:
+        """Durable-before-return variant of enqueue() (Phase 9.1 ledger
+        intent): XADDs and awaits the Redis ack, so the pending ledger row
+        is on the stream BEFORE the provider call it reserves budget for.
+        Raises on failure — callers fall back to fire-and-forget enqueue().
+        A timeout-cancelled XADD may still land server-side; duplicates are
+        harmless (pending rows upsert by request_id in the store)."""
+        payload = json.dumps(dataclasses.asdict(record), ensure_ascii=False)
+        await self._redis().xadd(self.stream, {"r": payload},
+                                 maxlen=self._maxlen, approximate=True)
+        self.enqueued += 1
+
     async def start(self) -> None:
         if self._task is not None:
             return

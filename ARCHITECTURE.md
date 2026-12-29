@@ -160,8 +160,13 @@ per-process (they only decide when a breaker trips). The decisions that must
 be shared are authoritative: open/hard-disable states propagate via the
 `tomato:breakers` snapshots (≤0.5 s sync loop) and exactly one replica may
 hold a half-open probe (`tomato:probe:{provider}` lease, Phase 9). Semantic
-cache entries persist to `cache_entries` when `DATABASE_URL` is set and are
-hydrated into memory at startup; the lookup hot path never touches Postgres.
+cache entries persist to `cache_entries` when `DATABASE_URL` is set (and
+`TOMATO_CACHE_PERSIST != off`), tagged with the producing embedder, and are
+hydrated into memory at startup; the lookup hot path never touches
+Postgres. The spend ledger rides the traces table: a pending row (on the
+Redis-Streams pipeline: awaited XADD intent) precedes each provider call
+and upserts to settled after it; a boot/rebuild sweep settles orphaned
+pending rows at their reserved estimate.
 
 ## Module map
 

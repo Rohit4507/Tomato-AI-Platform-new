@@ -291,7 +291,14 @@ unlicensed; no code copied):
   actuals. A crash mid-call leaves known reserved spend — never unknown
   spend. `GET /admin/ledger` shows settled + pending per team;
   `POST /admin/ledger/rebuild` (and boot) re-seeds budget counters from the
-  ledger after a Redis flush — never overwriting live counters.
+  ledger after a Redis flush — never overwriting live counters. On the
+  Redis-Streams pipeline the pending intent is XADD-**awaited** (durable
+  before the provider call, 0.5 s timeout → queue fallback); at boot and
+  on rebuild, orphaned pending rows older than 120 s are swept to
+  *settled at the reserved estimate* (`orphaned_swept` in the rebuild
+  report, ledger totals on `/api/status`). Cache entries record their
+  embedder: exact hits are embedder-independent, semantic reuse is
+  same-embedder only. `TOMATO_CACHE_PERSIST=off` disables PG persistence.
 - **CI now runs against real Postgres** (pgvector service): the Phase 3/4/6
   stores and the Phase 9 ledger/pgvector tests execute instead of skipping.
 

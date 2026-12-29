@@ -29,7 +29,7 @@ from .cache import SemanticCache, make_embedder, messages_to_text, skip_reason
 from .config import Settings
 from .evals import MemoryEvalStore, execute_run, new_run_id
 from .executor import AllProvidersFailed, ClientError, Executor
-from .ledger import rebuild_budgets_from_ledger
+from .ledger import rebuild_budgets_from_ledger, sweep_orphaned_pending
 from .limiter import Admission, make_limiter
 from .mcp import handle_rpc as mcp_handle_rpc
 from .orders import OrderStore
@@ -231,7 +231,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
     # Phase 9: pgvector-persisted semantic cache (write-through on store,
     # hydrated at startup in lifespan). Falls back to in-memory only.
     cache_persistence = None
-    if cache is None and settings.database_url:
+    if cache is None and settings.database_url and (settings.cache_persist or "pg") != "off":
         try:
             from .pgstore import PostgresCachePersistence
             cache_persistence = PostgresCachePersistence(settings.database_url)
@@ -408,6 +408,9 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                     log.info("semantic cache: hydrated %s entries from Postgres", loaded)
             except Exception as e:  # noqa: BLE001 — cache must not block boot
                 log.warning("cache hydration skipped: %s", e)
+        _swept = await sweep_orphaned_pending(trace_store)
+        if _swept:
+            log.info("ledger sweep: settled %s orphaned pending rows at estimate", _swept)
         try:
             _rep = await rebuild_budgets_from_ledger(trace_store, limiter)
             if _rep.get("seeded"):
@@ -503,6 +506,23 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         rec = TraceRecord(**kw)
         pipeline.enqueue(rec)
 
+    async def emit_pending(**kw) -> None:
+        """Ledger intent (Phase 9.1): on the Redis-Streams pipeline the
+        pending row is XADD-awaited so it is durable BEFORE the provider
+        call it reserves budget for; the in-process pipeline keeps the
+        queue path (same-process crash loses both anyway). A timed-out
+        XADD may still land server-side — the duplicate pending row
+        upserts by request_id, harmless. Never raises into the request."""
+        rec = TraceRecord(**kw)
+        aw = getattr(pipeline, "enqueue_awaited", None)
+        if aw is not None:
+            try:
+                await asyncio.wait_for(aw(rec), timeout=0.5)
+                return
+            except Exception as e:  # noqa: BLE001 — fall back to the queue
+                log.debug("ledger intent awaited write failed (%s); queueing", e)
+        pipeline.enqueue(rec)
+
     async def _run_shadow(request_id: str, team: Team, primary_model_id: str,
                           primary_content: str, primary_ms: int, body_snapshot: dict):
         """G3: background comparison run. Never raises into the hot path."""
@@ -553,7 +573,11 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
 
     @app.get("/api/status")
     async def status():
-        return {"providers": router.breakers.snapshots(),
+        try:
+            ledger = await trace_store.ledger_summary()
+        except Exception:  # noqa: BLE001 — status must not 500 on ledger shape
+            ledger = {}
+        return {"providers": router.breakers.snapshots(), "ledger": ledger,
                 "teams": store.team_count(),
                 "store": type(store).__name__,
                 "prompts": len(prompt_registry.list_prompts()),
@@ -1064,7 +1088,9 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         guard = _admin_guard(request)
         if guard:
             return guard
+        swept = await sweep_orphaned_pending(trace_store)
         report = await rebuild_budgets_from_ledger(trace_store, limiter)
+        report["orphaned_swept"] = swept
         return {"rebuild": report}
 
     @app.get("/admin/shadow")
@@ -1372,7 +1398,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         # (Memory upsert / Postgres ON CONFLICT). Skipped shapes never get
         # here: cache hits settle at 0 above; blocked/invalid/budget-denied
         # requests return before admission with settled rows only.
-        emit_trace(**trace_base(
+        await emit_pending(**trace_base(
             provider=None, model=None, cache_status=cache_status, status=0,
             error_code="pending", overhead_ms=overhead_of(),
             prompt_tokens=tokens_in, completion_tokens=0, total_tokens=tokens_in,

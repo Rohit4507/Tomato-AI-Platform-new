@@ -53,6 +53,9 @@ class Settings:
     # the semantic lookup (exact cache still applies) instead of queueing
     # behind a serial embedder and blowing the overhead budget.
     cache_max_embed_inflight: int = 2
+    # Semantic-cache PG persistence (Phase 9.1): "pg" (default, active when
+    # DATABASE_URL is set) or "off" — memory-only cache, previous behaviour.
+    cache_persist: str = "pg"
     embedder: str = "fastembed"      # fastembed | hash | api
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     # traces + config polling (Phase 3)
@@ -94,6 +97,7 @@ class Settings:
             cache_default_threshold=_float("TOMATO_CACHE_THRESHOLD", 0.92),
             cache_embed_timeout_s=_float("TOMATO_CACHE_EMBED_TIMEOUT_S", 2.0),
             cache_max_embed_inflight=max(1, int(_float("TOMATO_CACHE_MAX_EMBED_INFLIGHT", 2))),
+            cache_persist=(os.getenv("TOMATO_CACHE_PERSIST") or "pg").strip().lower(),
             embedder=os.getenv("TOMATO_EMBEDDER", "fastembed"),
             embedding_model=os.getenv("TOMATO_EMBEDDING_MODEL",
                                       "sentence-transformers/all-MiniLM-L6-v2"),

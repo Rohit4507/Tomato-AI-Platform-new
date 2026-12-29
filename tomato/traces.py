@@ -12,7 +12,7 @@ import asyncio
 import logging
 import time
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 
 log = logging.getLogger("tomato.traces")
 
@@ -112,6 +112,25 @@ class MemoryTraceStore:
         recs = [r for r in self._records
                 if since_ts is None or r.ts >= since_ts]
         return summarize_records([r.to_dict() for r in recs])
+
+    async def sweep_orphans(self, older_than_s: float = 120.0,
+                             now: float | None = None) -> int:
+        """Settle stale pending rows at their reserved estimate (Phase 9.1).
+
+        A request whose process died between the ledger intent and the
+        settle leaves a pending row; after `older_than_s` it is settled at
+        the reserved (worst-case) estimate — conservative: assumed spent,
+        never free. A late real settle still overwrites via write_batch
+        upsert, so sweeping a genuinely slow request is corrected, not
+        double-counted. Returns rows swept."""
+        cutoff = (time.time() if now is None else now) - older_than_s
+        swept = [replace(r, ledger_status="settled",
+                         cost_micro_inr=int(r.reserved_cost_micro_inr or 0))
+                 for r in self._records
+                 if r.ledger_status == "pending" and r.ts < cutoff]
+        if swept:
+            await self.write_batch(swept)
+        return len(swept)
 
     async def ledger_summary(self, team_id: str | None = None,
                              pending_limit: int = 50) -> dict:

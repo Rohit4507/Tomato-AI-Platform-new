@@ -389,6 +389,7 @@ class SemanticCache:
             try:
                 await asyncio.to_thread(self.persistence.save, {
                     "team_id": team_id, "route_key": route_key, "exact_key": key,
+                    "embedder": getattr(self.embedder, "name", "") or "",
                     "fingerprint": entry.fp, "vector": entry.vector,
                     "response": entry.response, "created_at": entry.created_at,
                     "ttl_s": entry.ttl_s})
@@ -402,6 +403,11 @@ class SemanticCache:
         if self.persistence is None:
             return 0
         records = await asyncio.to_thread(self.persistence.load_all)
+        # Embedder safety (Phase 9.1): exact hits are embedder-independent
+        # (key is a text hash), but semantic vectors are only comparable
+        # within the embedder that produced them — mismatched entries
+        # hydrate for exact hits only, never into the vector index.
+        current_emb = getattr(self.embedder, "name", "") or ""
         loaded = 0
         for rec in records or []:
             try:
@@ -419,11 +425,13 @@ class SemanticCache:
             if old is not None and old in self._vectors.get(ns, []):
                 self._vectors[ns].remove(old)
             bucket[entry.key] = entry
-            vecs = self._vectors.setdefault(ns, [])
-            vecs.append(entry)
-            while len(vecs) > self.max_per_namespace:
-                victim = vecs.pop(0)
-                bucket.pop(victim.key, None)
+            rec_emb = rec.get("embedder") or ""
+            if not rec_emb or not current_emb or rec_emb == current_emb:
+                vecs = self._vectors.setdefault(ns, [])
+                vecs.append(entry)
+                while len(vecs) > self.max_per_namespace:
+                    victim = vecs.pop(0)
+                    bucket.pop(victim.key, None)
             loaded += 1
         if loaded:
             log.info("semantic cache hydrated %s persisted entries", loaded)

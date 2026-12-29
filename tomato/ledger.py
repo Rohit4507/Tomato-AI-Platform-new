@@ -18,6 +18,23 @@ import logging
 log = logging.getLogger("tomato.ledger")
 
 
+async def sweep_orphaned_pending(trace_store, older_than_s: float = 120.0) -> int:
+    """Settle orphaned pending ledger rows at their reserved estimate.
+
+    Runs at boot (and on POST /admin/ledger/rebuild) before budgets are
+    rebuilt: rows whose process died mid-call count as spent at the
+    reserved worst case — never silently free. Stores without sweep
+    support (test doubles) simply skip. Returns rows swept."""
+    fn = getattr(trace_store, "sweep_orphans", None)
+    if fn is None:
+        return 0
+    try:
+        return int(await fn(older_than_s))
+    except Exception as e:  # noqa: BLE001 — sweep must never block boot
+        log.warning("orphan ledger sweep skipped: %s", e)
+        return 0
+
+
 async def rebuild_budgets_from_ledger(trace_store, limiter) -> dict:
     """Seed limiter spent counters from the ledger for teams with no live
     counter. Returns {"seeded": {team_id: micro_inr}, "skipped": [...]}."""
