@@ -75,10 +75,7 @@ has the step-by-step.
    words; IDs; script). Never cached/served: tools, temperature > 0,
    PII-bearing, chaos, truncated or schema-failed responses. Embeddings
    run off-loop with a hard timeout — a slow embedder degrades to
-   exact-only, never delays the hot path. A burst guard caps concurrent
-   embedding lookups (`TOMATO_CACHE_MAX_EMBED_INFLIGHT`, default 2): excess
-   requests skip the semantic lookup instead of queueing behind the serial
-   embedder (counted as `embed_skipped` in cache stats). Cache hits settle ₹0.
+   exact-only, never delays the hot path. Cache hits settle ₹0.
 8. **Execute** (`tomato/executor.py`) — retry once on transient errors,
    fall back across providers; chaos-flagged providers are skipped and
    chaos attempts never trip breakers or populate cache. Breakers
@@ -166,7 +163,7 @@ state, Peak-EWMA TTFT estimates. Documented limits of this choice are under
 | `tomato/limiter.py` | Redis Lua admission/settle (memory fallback) |
 | `tomato/executor.py` | Provider attempts, retry, fallback |
 | `tomato/pii.py` / `schemas.py` | Redaction/restore; JSON-schema validation + repair |
-| `tomato/cache.py` | Exact + semantic cache with entity guard + burst guard |
+| `tomato/cache.py` | Exact + semantic cache with entity guard |
 | `tomato/prompts.py` / `evals.py` | Immutable prompt versions + `production` label; gateway-true eval runner (accuracy/latency/cost per prompt×model, fallback off) |
 | `tomato/shadow.py` | Background candidate re-runs, agreement + token-Jaccard similarity |
 | `tomato/streamtraces.py` | Redis Streams trace transport + breaker snapshot publishing |
@@ -230,11 +227,6 @@ Local development is the same image via `docker compose up --build`
 - **Per-process breakers + shared snapshots vs Redis-authoritative breakers** —
   local state is fastest and simplest; snapshots give cluster visibility now,
   authoritative shared state is the documented next step for horizontal scale.
-- **Burst guard (cap concurrent embeds, skip the rest) vs unbounded queue** —
-  bounding beats queueing: a skipped semantic lookup costs one provider call,
-  a queued one costs the 50 ms overhead budget *and* the provider call.
-  Cost: some cacheable requests miss during bursts (visible via
-  `embed_skipped`).
 - **In-process FastEmbed + in-memory vectors vs API embedder + pgvector** —
   zero-config local dev and privacy; measured cost is CPU contention at 50-way
   concurrency (464 ms p95 vs <1 ms pure gateway path). Production path: API
@@ -264,6 +256,4 @@ Local development is the same image via `docker compose up --build`
   switch to SQL aggregates with time-partitioned traces.
 - In-process FastEmbed under high concurrency dominates overhead
   (measured: 464 ms p95 at 50-way concurrency vs <1 ms pure gateway
-  path) — mitigated by the burst guard (Phase 8: at most 2 concurrent
-  embedding lookups, the rest skip); for sustained volume use the API
-  embedder or a dedicated embedding service.
+  path) — use the API embedder or a dedicated embedding service.

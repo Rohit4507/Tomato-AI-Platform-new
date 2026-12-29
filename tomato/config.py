@@ -25,11 +25,6 @@ class Settings:
     service_role: str = "all"
     eval_hooks_enabled: bool = False
     admin_token: str = "dev-admin-token"
-    # Read-only "judge/viewer" token for public demos: GET /admin/* and the
-    # read-only MCP tools accept it; every mutation still needs admin_token.
-    # Disabled (None) unless JUDGE_TOKEN/VIEWER_TOKEN is set — never invent
-    # a default credential for a real deployment.
-    viewer_token: str | None = None
     mock_enabled: bool = True
     groq_api_key: str | None = None
     gemini_api_key: str | None = None
@@ -48,11 +43,6 @@ class Settings:
     cache_default_ttl_s: float = 3600.0
     cache_default_threshold: float = 0.92
     cache_embed_timeout_s: float = 2.0
-    # Burst guard (idea adopted from competitor gateways, rewritten here):
-    # at most this many embedding lookups run at once; excess requests skip
-    # the semantic lookup (exact cache still applies) instead of queueing
-    # behind a serial embedder and blowing the overhead budget.
-    cache_max_embed_inflight: int = 2
     embedder: str = "fastembed"      # fastembed | hash | api
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
     # traces + config polling (Phase 3)
@@ -74,8 +64,6 @@ class Settings:
             # Brief: hooks enabled by an env flag on the deployment. Accept both names.
             eval_hooks_enabled=_bool("ENABLE_EVAL_HOOKS", False) or _bool("TOMATO_EVAL_HOOKS", False),
             admin_token=os.getenv("ADMIN_TOKEN") or os.getenv("TOMATO_ADMIN_TOKEN", "dev-admin-token"),
-            viewer_token=(os.getenv("JUDGE_TOKEN") or os.getenv("VIEWER_TOKEN")
-                          or os.getenv("TOMATO_VIEWER_TOKEN") or None),
             mock_enabled=_bool("TOMATO_MOCK_PROVIDER", True) or _bool("TOMATO_MOCK_ONLY", False),
             groq_api_key=os.getenv("GROQ_API_KEY") or None,
             gemini_api_key=os.getenv("GEMINI_API_KEY") or None,
@@ -93,7 +81,6 @@ class Settings:
             cache_default_ttl_s=_float("TOMATO_CACHE_TTL_S", 3600.0),
             cache_default_threshold=_float("TOMATO_CACHE_THRESHOLD", 0.92),
             cache_embed_timeout_s=_float("TOMATO_CACHE_EMBED_TIMEOUT_S", 2.0),
-            cache_max_embed_inflight=max(1, int(_float("TOMATO_CACHE_MAX_EMBED_INFLIGHT", 2))),
             embedder=os.getenv("TOMATO_EMBEDDER", "fastembed"),
             embedding_model=os.getenv("TOMATO_EMBEDDING_MODEL",
                                       "sentence-transformers/all-MiniLM-L6-v2"),

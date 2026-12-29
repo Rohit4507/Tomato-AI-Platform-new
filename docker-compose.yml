@@ -16,7 +16,6 @@ services:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       ADMIN_TOKEN: ${ADMIN_TOKEN:-dev-admin-token}
-      JUDGE_TOKEN: ${JUDGE_TOKEN:-judge-demo-ro}
       # In-network service URLs (default unless .env overrides):
       DATABASE_URL: postgresql://tomato:tomato-dev-only@postgres:5432/tomato
       REDIS_URL: redis://redis:6379/0

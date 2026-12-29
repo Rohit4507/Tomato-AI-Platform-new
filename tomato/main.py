@@ -219,8 +219,7 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
     cache = cache or SemanticCache(
         make_embedder(settings),
         default_ttl_s=settings.cache_default_ttl_s,
-        default_threshold=settings.cache_default_threshold,
-        max_embed_inflight=settings.cache_max_embed_inflight)
+        default_threshold=settings.cache_default_threshold)
 
     # -- stores: Postgres when DATABASE_URL set, memory otherwise ----------
     pg_team_store = None
@@ -477,7 +476,6 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         return {"status": "ok", "role": settings.service_role,
                 "providers": [p.name for p in providers],
                 "eval_hooks": settings.eval_hooks_enabled,
-                "viewer_enabled": bool(settings.viewer_token),
                 "limiter": type(limiter).__name__,
                 "store": type(store).__name__,
                 "embedder": getattr(cache.embedder, "name", "unknown")}
@@ -550,27 +548,12 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
 
     # ------------------------------------------------- control plane (admin API)
     def _admin_guard(request: Request):
-        """Role-aware guard (judge/viewer tokens — idea adopted from
-        competitor public demos, rewritten here): the admin token may do
-        everything; an optional read-only viewer token (Settings.viewer_token,
-        JUDGE_TOKEN env) may GET /admin/* and call the read-only MCP tools
-        (POST /mcp) but every mutation returns 403 read_only_token.
-        Disabled entirely unless a viewer token is configured."""
         auth = request.headers.get("authorization") or ""
         token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-        if settings.admin_token and hmac.compare_digest(token, settings.admin_token):
-            request.state.role = "admin"
-            return None
-        viewer = settings.viewer_token
-        if viewer and token and hmac.compare_digest(token, viewer):
-            request.state.role = "viewer"
-            if request.method in ("GET", "HEAD") or request.url.path == "/mcp":
-                return None
-            return error_response(403, "read_only_token",
-                                  "judge/viewer token is read-only; mutations need the admin token",
-                                  "authentication_error")
-        return error_response(401, "invalid_admin_token",
-                              "invalid or missing admin token", "authentication_error")
+        if not settings.admin_token or not hmac.compare_digest(token, settings.admin_token):
+            return error_response(401, "invalid_admin_token",
+                                  "invalid or missing admin token", "authentication_error")
+        return None
 
     def _team_public(t: Team) -> dict:
         return {"id": t.id, "name": t.name, "rpm": t.rpm,

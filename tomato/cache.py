@@ -271,26 +271,17 @@ class _TeamStats:
     hits_semantic: int = 0
     misses: int = 0
     stores: int = 0
-    embed_skipped: int = 0        # burst guard skipped the semantic lookup
     bypasses: dict = field(default_factory=dict)
 
 
 class SemanticCache:
     def __init__(self, embedder, default_ttl_s: float = 3600,
                  default_threshold: float = 0.92, max_per_namespace: int = 5000,
-                 clock=time.time, max_embed_inflight: int = 2):
+                 clock=time.time):
         self.embedder = embedder
         self.default_ttl_s = default_ttl_s
         self.default_threshold = default_threshold
         self.max_per_namespace = max_per_namespace
-        # Burst guard: cap concurrent embedding lookups. The local FastEmbed
-        # embedder serializes behind a lock, so under a 50-way burst every
-        # request used to queue for ~10-400ms of embed time (measured p95
-        # 464ms). With a cap of 2, admitted lookups proceed and the rest
-        # skip straight to the provider (exact hits unaffected) — overhead
-        # stays bounded, and stats().embed_skipped proves it happened.
-        self.max_embed_inflight = max(1, int(max_embed_inflight))
-        self._embed_inflight = 0
         self._clock = clock
         self._exact: dict[tuple[str, str], dict[str, CacheEntry]] = {}
         self._vectors: dict[tuple[str, str], list[CacheEntry]] = {}
@@ -311,21 +302,13 @@ class SemanticCache:
     def _live(self, entry: CacheEntry) -> bool:
         return self._clock() < entry.created_at + entry.ttl_s
 
-    async def _embed_one(self, text: str, timeout_s: float,
-                         team_id: str | None = None) -> list[float] | None:
-        if self._embed_inflight >= self.max_embed_inflight:
-            if team_id is not None:
-                self._stat(team_id).embed_skipped += 1
-            return None
-        self._embed_inflight += 1
+    async def _embed_one(self, text: str, timeout_s: float) -> list[float] | None:
         try:
             vecs = await asyncio.wait_for(
                 asyncio.to_thread(self.embedder.embed, [text]), timeout=timeout_s)
             return vecs[0] if vecs else None
         except Exception:   # timeout / embedder down: semantic is best-effort
             return None
-        finally:
-            self._embed_inflight -= 1
 
     # -- public API -------------------------------------------------------------
     async def lookup(self, team_id: str, route_key: str, text: str, body: dict,
@@ -339,7 +322,7 @@ class SemanticCache:
             self._stat(team_id).hits_exact += 1
             return "hit_exact", json.loads(json.dumps(entry.response))
         fp = fingerprint(text)
-        vec = await self._embed_one(text, embed_timeout_s, team_id)
+        vec = await self._embed_one(text, embed_timeout_s)
         if vec is not None:
             thr = self.default_threshold if threshold is None else threshold
             best, best_sim = None, -1.0
@@ -360,7 +343,7 @@ class SemanticCache:
                     embed_timeout_s: float = 2.0) -> None:
         ns = (team_id, route_key)
         key = self._exact_key(team_id, route_key, text, body)
-        vec = await self._embed_one(text, embed_timeout_s, team_id)
+        vec = await self._embed_one(text, embed_timeout_s)
         entry = CacheEntry(key=key, fp=fingerprint(text), vector=vec,
                            response=json.loads(json.dumps(response)),
                            created_at=self._clock(),
@@ -387,7 +370,6 @@ class SemanticCache:
             served = st.hits_exact + st.hits_semantic
             return {"hits_exact": st.hits_exact, "hits_semantic": st.hits_semantic,
                     "misses": st.misses, "stores": st.stores,
-                    "embed_skipped": st.embed_skipped,
                     "bypasses": dict(st.bypasses),
                     "hit_rate": round(served / total, 4) if total else 0.0}
         if team_id is not None:
@@ -398,7 +380,6 @@ class SemanticCache:
             agg.hits_semantic += st.hits_semantic
             agg.misses += st.misses
             agg.stores += st.stores
-            agg.embed_skipped += st.embed_skipped
             for k, v in st.bypasses.items():
                 agg.bypasses[k] = agg.bypasses.get(k, 0) + v
         return one(agg)
