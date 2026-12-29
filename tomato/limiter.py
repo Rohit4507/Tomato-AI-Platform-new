@@ -105,16 +105,6 @@ class MemoryLimiter:
                 "tokens_used": self._tokens_used.get(team_id, 0),
                 "reserved_tokens": r_tok}
 
-    async def seed_spent(self, team_id: str, micro_inr: int, tokens: int) -> bool:
-        """Ledger rebuild (Phase 9): initialise spent counters ONLY when the
-        team has none yet (e.g. Redis flushed). Never overwrites live spend."""
-        async with self.lock:
-            if self._spent.get(team_id, 0) > 0 or self._tokens_used.get(team_id, 0) > 0:
-                return False
-            self._spent[team_id] = int(micro_inr)
-            self._tokens_used[team_id] = int(tokens)
-            return True
-
 
 # --------------------------------------------------------------------------
 # Redis backend (Lua)
@@ -172,14 +162,6 @@ local remaining = (budget >= 0) and (budget - spent - reserved - est) or -1
 return {1, 'ok', (rpm > 0) and (rpm - n - 1) or -1, remaining}
 """
 
-SEED_LUA = """
--- KEYS[1]=budget hash  ARGV: micro tokens
-if redis.call('HEXISTS', KEYS[1], 'spent') == 1 then return 0 end
-redis.call('HSET', KEYS[1], 'spent', tonumber(ARGV[1]), 'tokens_used', tonumber(ARGV[2]))
-redis.call('EXPIRE', KEYS[1], 2592000)
-return 1
-"""
-
 SETTLE_LUA = """
 -- KEYS[1]=budget hash  KEYS[2]=reservations zset
 -- ARGV: now_ms req_id micro tokens settled_ttl_s
@@ -205,7 +187,6 @@ class RedisLimiter:
         self.r = client
         self._admit = client.register_script(ADMIT_LUA)
         self._settle = client.register_script(SETTLE_LUA)
-        self._seed = client.register_script(SEED_LUA)
 
     @classmethod
     def from_url(cls, url: str) -> "RedisLimiter":
@@ -245,12 +226,6 @@ class RedisLimiter:
                 "reserved_micro_inr": int(h.get("reserved", 0)),
                 "tokens_used": int(h.get("tokens_used", 0)),
                 "reserved_tokens": int(h.get("reserved_tokens", 0))}
-
-    async def seed_spent(self, team_id: str, micro_inr: int, tokens: int) -> bool:
-        """Ledger rebuild (Phase 9): set spent only if the hash has none."""
-        res = await self._seed(keys=[f"bud:{{{team_id}}}"],
-                               args=[int(micro_inr), int(tokens)])
-        return int(res) == 1
 
     async def aclose(self) -> None:
         await self.r.aclose()

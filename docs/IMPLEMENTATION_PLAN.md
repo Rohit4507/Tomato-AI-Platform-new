@@ -15,16 +15,13 @@ are implemented; known partials are listed at the end, not hidden.
 | 6 | Observability & experiments: metrics/traces APIs, admin dashboard, shadow traffic, A/B routing, MCP server (6 read-only tools) + stdio shim, load test | `tomato/static/admin.html`, `tomato/shadow.py`, `tomato/mcp.py`, `scripts/loadtest.py` | Load gate: 50-stream gateway overhead p95 < 50 ms |
 | 7 | Durability & deployment: Redis Streams trace pipeline (consumer group, ack-after-write, idempotent `request_id`), breaker snapshots published to Redis, uvloop+httptools image, Render blueprint (Neon Postgres + Upstash Redis) | `tomato/streamtraces.py`, `Dockerfile`, `render.yaml`, `docker-compose.yml` | Kill the trace writer mid-flight: no trace loss after restart |
 | 8 | Judge mode & hardening (ideas adapted from competitor gateways, rewritten): read-only judge token for `/admin/*` GETs + MCP, semantic-cache burst guard, spoken-digit Hindi/English PII, cost-per-correct eval metric, cache calibration script, demo seeder, CI | `tomato/config.py`, `tomato/cache.py`, `tomato/pii.py`, `scripts/calibrate_cache.py`, `scripts/seed_demo.py`, `.github/workflows/ci.yml` | Viewer token reads but cannot mutate (403); burst guard caps embed concurrency; calibration shows 0 guarded wrong-hits |
-| 9 | Authoritative shared state: pgvector-persisted semantic cache (write-through + startup hydration), Redis-authoritative breaker decisions (≤0.5 s trip propagation, single cluster-wide probe lease), ledger-before-call budgets (pending row → settled upsert, rebuild counters from ledger after Redis loss), CI against real pgvector Postgres | `tomato/pgstore.py`, `tomato/cache.py`, `tomato/breaker.py`, `tomato/streamtraces.py`, `tomato/ledger.py`, `tomato/limiter.py`, `.github/workflows/ci.yml` | Kill Redis: budgets rebuild from the ledger (never reset to zero); two replicas share one probe; cache hits survive a gateway restart |
 
 ## Known partials (honest)
 
-- Breaker *windows* are per-process (by design — they only decide when to
-  trip); open/hard-disable decisions and the half-open probe are
-  Redis-authoritative since Phase 9. With no `REDIS_URL`, behaviour falls
-  back to purely local breakers.
-- Semantic-cache vectors persist to Postgres/pgvector when `DATABASE_URL`
-  is set (Phase 9); without it they are memory-only as before.
+- Circuit-breaker state is per-process; snapshots are published to Redis
+  every 10 s for cluster visibility but are not yet authoritative.
+- Semantic-cache vectors live in-process (lost on restart); the Postgres
+  schema already targets the pgvector image — persistence is the next step.
 - Window metrics aggregate in memory over the trace store.
 - One image (`SERVICE_ROLE=all`) runs gateway + control plane + agent;
   split points (stream consumer, stores) are isolated if scale demands it.
