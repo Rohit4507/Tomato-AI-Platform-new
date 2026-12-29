@@ -5,9 +5,11 @@ budgets, semantic cache, guardrails, prompt registry, evals and async tracing �
 refund-resolution agent that only talks to LLMs through this gateway.
 
 **Plan:** [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) — phases, files, acceptance gates.
-**Status:** Phases 1–7 implemented (gateway core, routing/resilience, guardrails/cache/
+**Status:** Phases 1–9 implemented (gateway core, routing/resilience, guardrails/cache/
 persistence, control plane/prompts/evals, refund agent, dashboard/shadow/A-B/MCP/load test,
-Redis-Streams durability + Render/Vercel deployment). 82 tests pass (`pytest -q`).
+Redis-Streams durability + Render/Vercel deployment, judge mode + cache burst guard,
+pgvector cache persistence + Redis-authoritative breakers + ledger-before-call budgets).
+112 tests (`pytest -q`; CI runs the full suite against a real pgvector Postgres on every push).
 **Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md) — diagrams, data model, trade-offs.
 
 ## Live demo & test logins (works in incognito, no signup)
@@ -31,7 +33,12 @@ Redis-Streams durability + Render/Vercel deployment). 82 tests pass (`pytest -q`
 - **Dashboard:** open `/` or `/admin-ui` on either deployment. On Render the admin token
   is a generated secret and is deliberately **not** published (real provider keys are
   attached — anyone with it could mint unlimited-budget teams). The dashboard UI itself
-  loads publicly; authenticated data needs the admin token.
+  loads publicly; authenticated data needs the admin token — **or the read-only judge
+  token**: paste `judge-demo-ro` in the dashboard token dialog to browse teams, traces,
+  metrics and prompts (and use MCP) without any mutation rights (writes return
+  `403 read_only_token`). Enabled by `JUDGE_TOKEN` (Render blueprint sets `judge-demo-ro`
+  for the public demo; local `docker compose` defaults to it; plain `uvicorn` dev:
+  `JUDGE_TOKEN=judge-demo-ro`). `GET /health` shows `viewer_enabled`.
 - **Refund agent demo:** `POST /agent/conversations` with the demo team key:
   `TMT-1001` → `refund_issued`, `TMT-1002` → `escalated` (> ₹5,000), `TMT-1003` → `rejected`.
 - **Mock-only dashboard demo (Vercel):** https://tomato-ai-platform-new.vercel.app —
@@ -201,10 +208,15 @@ curl -s -X POST localhost:8080/agent/conversations -H "Authorization: Bearer $KE
   | A cache-bypass | 0 ms | 0 ms | 112 ms | 0 |
   | B cache-eligible miss | 233 ms | 464 ms | 581 ms | 0 |
 
-  Gate (phase A overhead p95 < 50 ms): **PASS**. Honest reading: the pure gateway path
-  (auth→route→admission→executor) is sub-millisecond; phase B's cost is the in-process
-  embedding lookup under 50-way CPU contention — in production use the API embedder or a
-  dedicated embedding service.
+  Gate (then: phase A only): **PASS**. Honest reading: the pure gateway path
+  (auth→route→admission→executor) is sub-millisecond; phase B's cost was the in-process
+  embedding lookup under 50-way CPU contention. **Phase 8 fix:** a burst guard caps
+  concurrent embedding lookups (`TOMATO_CACHE_MAX_EMBED_INFLIGHT`, default 2) — excess
+  requests skip the semantic lookup (exact hits unaffected) instead of queueing, counted
+  as `cache.embed_skipped` in `/v1/usage`. The load-test gate now requires **both** phases
+  p95 < 50 ms. Re-run with the hash embedder, 50 streams: A p95 0 ms, **B p95 3 ms**,
+  0 errors (hash embedder is lexical/dev-only; re-run against a FastEmbed deployment to
+  refresh the production numbers — the guard bounds the queue either way).
 
 Demo:
 ```bash
@@ -229,7 +241,66 @@ Adopted from the split-service reference deployment (pujari-shivaraj/gateway):
 - **uvloop + httptools** in the Docker image CMD (C event loop / HTTP parser).
 - **Render blueprint** (`render.yaml`): one free Docker web service, health check
   `/health`, secrets via dashboard (`DATABASE_URL` Neon, `REDIS_URL` Upstash,
-  provider keys, generated `ADMIN_TOKEN`). Step-by-step: `docs/DEPLOY_RENDER.md`.
+  provider keys, generated `ADMIN_TOKEN`, public read-only `JUDGE_TOKEN`).
+  Step-by-step: `docs/DEPLOY_RENDER.md`.
+
+## Phase 8: judge mode, burst guard, spoken PII, calibration (competitor ideas, rewritten)
+
+Ideas adapted from the other Tomato gateways in this hackathon cohort —
+concepts and patterns studied, all code rewritten here (those repos are
+unlicensed; no code copied):
+
+- **Read-only judge token** (`JUDGE_TOKEN` env): `GET /admin/*` + `POST /mcp`
+  accept it, every mutation returns `403 read_only_token`. Disabled unless set.
+- **Semantic-cache burst guard**: at most `TOMATO_CACHE_MAX_EMBED_INFLIGHT`
+  (default 2) embedding lookups run at once; the rest skip semantic lookup
+  (exact cache still serves). Fixes the 50-way FastEmbed queue measured in
+  Phase 6; `embed_skipped` is exposed in cache stats.
+- **Spoken-digit PII**: phone numbers spelled as Hindi/Hinglish/English/
+  Devanagari number *words* ("nau aath saat…", "nine eight seven…", incl.
+  "double seven") and spoken emails ("rahul dot kumar at gmail dot com") are
+  redacted; only full valid 10-digit mobile sequences qualify.
+- **Cost-per-correct** in eval summaries (`cost_per_correct_micro_inr`):
+  total spend ÷ correct answers per prompt×model — the honest "which model
+  is cheaper for this prompt" number.
+- **`scripts/calibrate_cache.py`**: paraphrase vs near-miss pairs scored under
+  similarity-only vs entity-guarded policies. Hash-embedder run (threshold
+  0.60): similarity-only would wrongly hit 8 near-misses; entity-guarded: **0**.
+- **`scripts/seed_demo.py`**: one command seeds a judge demo team, chat/agent
+  traces (miss → exact hit), and a sync eval run into any running instance.
+- **CI** (`.github/workflows/ci.yml`): py3.12, byte-compile + `pytest -q`.
+- Fixed a shutdown hang in the Redis-Streams consumer `stop()` (cancelling a
+  blocked XREADGROUP can wait forever with modern redis-py/fakeredis):
+  poll-boundary exit + grace wait.
+
+## Phase 9: authoritative shared state (ideas adapted from competitor gateways, rewritten)
+
+- **pgvector-persisted semantic cache** (`tomato/pgstore.py`
+  `PostgresCachePersistence`): exact key + response JSON + embedding in a
+  `vector(384)` column with an HNSW cosine index (JSONB fallback for other
+  dimensions/servers). Write-through on store; hydrated into the in-memory
+  index at startup — cached answers now survive restarts.
+- **Redis-authoritative breakers**: open/hard-disable decisions and the
+  single half-open probe are cluster decisions — trips propagate between
+  replicas in ≤0.5 s (`tomato:probe:{provider}` SET NX EX lease; snapshot
+  sync loop), while per-replica window counters stay local. No Redis → the
+  original per-process semantics, unchanged.
+- **Ledger-before-call budgets** (`tomato/ledger.py`): every provider-bound
+  request first persists a *pending* trace row carrying the reserved
+  worst-case estimate, then upserts the same `request_id` to *settled* with
+  actuals. A crash mid-call leaves known reserved spend — never unknown
+  spend. `GET /admin/ledger` shows settled + pending per team;
+  `POST /admin/ledger/rebuild` (and boot) re-seeds budget counters from the
+  ledger after a Redis flush — never overwriting live counters. On the
+  Redis-Streams pipeline the pending intent is XADD-**awaited** (durable
+  before the provider call, 0.5 s timeout → queue fallback); at boot and
+  on rebuild, orphaned pending rows older than 120 s are swept to
+  *settled at the reserved estimate* (`orphaned_swept` in the rebuild
+  report, ledger totals on `/api/status`). Cache entries record their
+  embedder: exact hits are embedder-independent, semantic reuse is
+  same-embedder only. `TOMATO_CACHE_PERSIST=off` disables PG persistence.
+- **CI now runs against real Postgres** (pgvector service): the Phase 3/4/6
+  stores and the Phase 9 ledger/pgvector tests execute instead of skipping.
 
 ## Feature status
 
@@ -237,23 +308,26 @@ Adopted from the split-service reference deployment (pujari-shivaraj/gateway):
 |---|---|
 | OpenAI-compatible `POST /v1/chat/completions` (streaming SSE, tools), `GET /v1/models`, `GET /v1/usage` | ✅ Implemented |
 | Routing policies (cheapest / fastest Peak-EWMA / best-quality), fallback, `X-Tomato-Chaos` | ✅ Implemented |
-| Circuit breakers, one retry, provider fallback | ✅ Implemented (state per-process; snapshots shared via Redis) |
+| Circuit breakers, one retry, provider fallback | ✅ Implemented (Redis-authoritative open/probe decisions; local windows — Phase 9) |
 | Atomic budgets: RPM + ₹ + token budget (Redis Lua reserve/settle) | ✅ Implemented |
-| PII redaction/restore (Aadhaar Verhoeff, PAN, Luhn, UPI, IFSC, phones, Devanagari) | ✅ Implemented |
+| PII redaction/restore (Aadhaar Verhoeff, PAN, Luhn, UPI, IFSC, phones, Devanagari digits + spoken Hindi/English digit words, spoken email) | ✅ Implemented |
 | Blocked topics + JSON-schema validation with one repair retry | ✅ Implemented |
-| Semantic cache with entity guard (exact + cosine) | ✅ Implemented (vectors in-process; pgvector is next) |
+| Semantic cache with entity guard (exact + cosine) + burst guard (`embed_skipped`) | ✅ Implemented (pgvector-persisted, hydrated at startup — Phase 9) |
 | Postgres persistence (teams, traces, prompts, evals, shadow) + in-memory fallback | ✅ Implemented |
 | Durable tracing: Redis Streams consumer group, ack-after-write | ✅ Implemented |
 | Prompt registry (immutable versions, production label, flip-to-promote) | ✅ Implemented |
-| Eval runner (accuracy/latency/cost per prompt × model) | ✅ Implemented |
+| Eval runner (accuracy/latency/cost + cost-per-correct per prompt × model) | ✅ Implemented |
 | Admin control plane: teams CRUD, key rotate/revoke, dashboard (`/admin-ui`, `/admin/console`) | ✅ Implemented |
 | Metrics/traces APIs, shadow traffic, A/B routing | ✅ Implemented |
 | MCP server (`POST /mcp`, 6 read-only tools) + stdio shim | ✅ Implemented |
 | Reference refund agent (`lookup_order` / `issue_refund` / `escalate_to_human`, ₹5,000 policy) | ✅ Implemented |
-| Load test (`scripts/loadtest.py`, 50-way, gate PASS) + 82 pytest tests | ✅ Implemented |
+| Load test (`scripts/loadtest.py`, 50-way, both-phases gate) + 112 pytest tests + CI (real pgvector Postgres) | ✅ Implemented |
+| Read-only judge token (`JUDGE_TOKEN`): dashboard/MCP browsing, mutations 403 | ✅ Implemented (Phase 8) |
+| Cache calibration (`scripts/calibrate_cache.py`) + demo seeder (`scripts/seed_demo.py`) | ✅ Implemented (Phase 8) |
 | Deployment: Docker Compose, Render blueprint (`render.yaml`), live Vercel demo | ✅ Implemented |
-| Multi-replica shared breaker state (authoritative) | ⚠️ Partial — snapshots published to Redis, not yet authoritative |
-| pgvector-persisted semantic vectors | ⚠️ Partial — schema targets pgvector image; vectors in-process in v1 |
+| Multi-replica shared breaker state (authoritative) | ✅ Implemented (Phase 9: ≤0.5 s trip propagation + single shared probe lease) |
+| pgvector-persisted semantic vectors | ✅ Implemented (Phase 9: `cache_entries` table, write-through + startup hydration) |
+| Ledger-before-call spend records + budget rebuild from ledger | ✅ Implemented (Phase 9: `/admin/ledger`, `/admin/ledger/rebuild`) |
 
 Known limitations are listed under "Honest limitations" below and in ARCHITECTURE.md.
 
@@ -300,7 +374,7 @@ implementation tool, under the author's direction:
   environment issues, deployed the live demo, and verified behaviour end-to-end
   (agent outcomes, dashboard, load test).
 - **Verification:** no AI-generated code was shipped untested — every phase was gated on
-  the pytest suite (82 tests passing) plus live smoke tests described in each phase
+  the pytest suite (94 tests) plus live smoke tests described in each phase
   section above. Limitations are documented honestly rather than hidden.
 - **Secrets:** no API keys or tokens were committed (`.env` is git-ignored; only
   `.env.example` with placeholders is tracked).

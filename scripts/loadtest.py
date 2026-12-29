@@ -11,7 +11,11 @@ Two phases, same concurrency:
                       (auth, routing, admission, executor vs mock provider).
   B) cache-eligible — temperature=0 + unique prompts (all misses): adds the
                       semantic-cache embedding lookup to the gateway path.
-Gate: phase A overhead p95 < 50 ms (exit 1 otherwise). Reproduce with:
+Gate: BOTH phases overhead p95 < 50 ms, 0 errors (exit 1 otherwise).
+Phase B is bounded by the cache burst guard (tomato/cache.py): at most
+TOMATO_CACHE_MAX_EMBED_INFLIGHT (default 2) embedding lookups run at once;
+the rest skip the semantic lookup, which /v1/usage reports as
+cache.embed_skipped. Reproduce with:
   python3 scripts/loadtest.py --base-url http://127.0.0.1:8080 --concurrency 50
 
 The script creates its own high-RPM team via the eval hook (server needs
@@ -104,17 +108,28 @@ async def main():
             key = r.json()["api_key"]
 
         print(f"loadtest: {args.concurrency} concurrent streams -> {base}")
+        # (embedder reported by /health so the numbers are interpretable)
         ra = await run_phase(client, base, key, args.concurrency, 0.7, "bypass")
         p95a = report("A cache-bypass (temperature=0.7)", ra)
         rb = await run_phase(client, base, key, args.concurrency, 0.0, "eligible")
         p95b = report("B cache-eligible misses (temperature=0)", rb)
 
+        cache_stats = {}
+        try:
+            u = await client.get(base + "/v1/usage",
+                                 headers={"Authorization": f"Bearer {key}"})
+            if u.status_code == 200:
+                cache_stats = u.json().get("cache") or {}
+        except Exception:  # noqa: BLE001 — stats are reporting only
+            pass
         summary = {"concurrency": args.concurrency,
                    "phaseA_overhead_p95_ms": p95a, "phaseB_overhead_p95_ms": p95b,
-                   "phaseA_errors": ra["errors"], "phaseB_errors": rb["errors"]}
+                   "phaseA_errors": ra["errors"], "phaseB_errors": rb["errors"],
+                   "cache": cache_stats}
         print("SUMMARY " + json.dumps(summary))
-        ok = p95a is not None and p95a < 50 and ra["errors"] == 0 and rb["errors"] == 0
-        print("GATE phase A overhead p95 < 50ms:", "PASS" if ok else "FAIL")
+        ok = (p95a is not None and p95a < 50 and ra["errors"] == 0
+              and p95b is not None and p95b < 50 and rb["errors"] == 0)
+        print("GATE both phases overhead p95 < 50ms:", "PASS" if ok else "FAIL")
         return 0 if ok else 1
 
 

@@ -23,6 +23,7 @@ embeddings API when configured.
 """
 import asyncio
 import hashlib
+import logging
 import json
 import math
 import re
@@ -30,6 +31,8 @@ import time
 from dataclasses import dataclass, field
 
 from .pii import normalize_digits
+
+log = logging.getLogger("tomato.cache")
 
 # --------------------------------------------------------------------------
 # entity fingerprint
@@ -41,8 +44,21 @@ _CUR = {"₹": "INR", "rs": "INR", "rs.": "INR", "inr": "INR", "rupee": "INR",
 _NEGATIONS = {
     "not", "no", "never", "cannot", "can't", "cant", "don't", "dont", "won't",
     "wont", "isn't", "isnt", "aren't", "arent", "shouldn't", "shouldnt",
-    "without", "none", "neither", "nor", "hardly", "barely", "n't",
+    "without", "none", "neither", "nor", "hardly", "barely", "n't", "non",
     "mat", "mana", "nahin", "nahi",  # Hindi / Hinglish polarity words
+}
+# Words carrying a negating/opposite prefix (unpaid vs paid, ineligible vs
+# eligible): the whole word becomes a fingerprint token whenever a
+# recognizable prefix is present, so prefixed antonyms can never collide
+# with their base words ("non-refundable" tokenizes to non+refundable,
+# caught by neg:non; "nonrefundable"/"unpaid" are caught here).
+_PREFIXES = ("non", "anti", "un", "in", "im", "dis")
+# Directional / comparative / scope words: "above ₹500" must never serve
+# the cached answer for "below ₹500" even though amounts match.
+_SCOPE = {
+    "above", "below", "before", "after", "over", "under", "more", "less",
+    "increase", "increased", "decrease", "decreased", "inside", "outside",
+    "open", "closed", "eligible", "ineligible", "refundable", "paid",
 }
 _AMOUNT = re.compile(
     r"(?P<c1>₹|\$|rs\.?|inr|usd)?\s*"
@@ -96,6 +112,12 @@ def entities(text: str) -> frozenset[str]:
     for w in _WORD.findall(norm):
         if w in _NEGATIONS:
             out.add(f"neg:{w}")
+        if w in _SCOPE:
+            out.add(f"scope:{w}")
+        for pre in _PREFIXES:
+            if w.startswith(pre) and len(w) - len(pre) >= 4:
+                out.add(f"pfx:{w}")
+                break
     if re.search(r"[\u0900-\u097F]", text):   # Devanagari script present
         out.add("script:deva")
     return frozenset(out)
@@ -252,17 +274,32 @@ class _TeamStats:
     hits_semantic: int = 0
     misses: int = 0
     stores: int = 0
+    embed_skipped: int = 0        # burst guard skipped the semantic lookup
     bypasses: dict = field(default_factory=dict)
 
 
 class SemanticCache:
     def __init__(self, embedder, default_ttl_s: float = 3600,
                  default_threshold: float = 0.92, max_per_namespace: int = 5000,
-                 clock=time.time):
+                 clock=time.time, max_embed_inflight: int = 2,
+                 persistence=None):
         self.embedder = embedder
         self.default_ttl_s = default_ttl_s
         self.default_threshold = default_threshold
         self.max_per_namespace = max_per_namespace
+        # Burst guard: cap concurrent embedding lookups. The local FastEmbed
+        # embedder serializes behind a lock, so under a 50-way burst every
+        # request used to queue for ~10-400ms of embed time (measured p95
+        # 464ms). With a cap of 2, admitted lookups proceed and the rest
+        # skip straight to the provider (exact hits unaffected) — overhead
+        # stays bounded, and stats().embed_skipped proves it happened.
+        self.max_embed_inflight = max(1, int(max_embed_inflight))
+        # Optional write-through persistence (Phase 9, pgstore.
+        # PostgresCachePersistence): entries survive restarts and are
+        # hydrated back into this in-memory index at startup. Lookup hot
+        # path is unchanged — persistence only runs on store/load.
+        self.persistence = persistence
+        self._embed_inflight = 0
         self._clock = clock
         self._exact: dict[tuple[str, str], dict[str, CacheEntry]] = {}
         self._vectors: dict[tuple[str, str], list[CacheEntry]] = {}
@@ -283,13 +320,21 @@ class SemanticCache:
     def _live(self, entry: CacheEntry) -> bool:
         return self._clock() < entry.created_at + entry.ttl_s
 
-    async def _embed_one(self, text: str, timeout_s: float) -> list[float] | None:
+    async def _embed_one(self, text: str, timeout_s: float,
+                         team_id: str | None = None) -> list[float] | None:
+        if self._embed_inflight >= self.max_embed_inflight:
+            if team_id is not None:
+                self._stat(team_id).embed_skipped += 1
+            return None
+        self._embed_inflight += 1
         try:
             vecs = await asyncio.wait_for(
                 asyncio.to_thread(self.embedder.embed, [text]), timeout=timeout_s)
             return vecs[0] if vecs else None
         except Exception:   # timeout / embedder down: semantic is best-effort
             return None
+        finally:
+            self._embed_inflight -= 1
 
     # -- public API -------------------------------------------------------------
     async def lookup(self, team_id: str, route_key: str, text: str, body: dict,
@@ -303,7 +348,7 @@ class SemanticCache:
             self._stat(team_id).hits_exact += 1
             return "hit_exact", json.loads(json.dumps(entry.response))
         fp = fingerprint(text)
-        vec = await self._embed_one(text, embed_timeout_s)
+        vec = await self._embed_one(text, embed_timeout_s, team_id)
         if vec is not None:
             thr = self.default_threshold if threshold is None else threshold
             best, best_sim = None, -1.0
@@ -324,7 +369,7 @@ class SemanticCache:
                     embed_timeout_s: float = 2.0) -> None:
         ns = (team_id, route_key)
         key = self._exact_key(team_id, route_key, text, body)
-        vec = await self._embed_one(text, embed_timeout_s)
+        vec = await self._embed_one(text, embed_timeout_s, team_id)
         entry = CacheEntry(key=key, fp=fingerprint(text), vector=vec,
                            response=json.loads(json.dumps(response)),
                            created_at=self._clock(),
@@ -340,6 +385,57 @@ class SemanticCache:
             victim = vecs.pop(0)
             bucket.pop(victim.key, None)
         self._stat(team_id).stores += 1
+        if self.persistence is not None:
+            try:
+                await asyncio.to_thread(self.persistence.save, {
+                    "team_id": team_id, "route_key": route_key, "exact_key": key,
+                    "embedder": getattr(self.embedder, "name", "") or "",
+                    "fingerprint": entry.fp, "vector": entry.vector,
+                    "response": entry.response, "created_at": entry.created_at,
+                    "ttl_s": entry.ttl_s})
+            except Exception as e:  # noqa: BLE001 — persistence must never fail a response
+                log.warning("cache persistence save failed (non-fatal): %s", e)
+
+    async def load_persisted(self) -> int:
+        """Hydrate in-memory indexes from the persistent store (Phase 9).
+        Expired entries are skipped; per-namespace cap evicts oldest first.
+        Returns the number of live entries loaded."""
+        if self.persistence is None:
+            return 0
+        records = await asyncio.to_thread(self.persistence.load_all)
+        # Embedder safety (Phase 9.1): exact hits are embedder-independent
+        # (key is a text hash), but semantic vectors are only comparable
+        # within the embedder that produced them — mismatched entries
+        # hydrate for exact hits only, never into the vector index.
+        current_emb = getattr(self.embedder, "name", "") or ""
+        loaded = 0
+        for rec in records or []:
+            try:
+                entry = CacheEntry(
+                    key=rec["exact_key"], fp=rec.get("fingerprint", ""),
+                    vector=rec.get("vector"), response=rec["response"],
+                    created_at=float(rec["created_at"]), ttl_s=float(rec.get("ttl_s") or 3600))
+            except Exception:  # noqa: BLE001 — one bad row must not block boot hydration
+                continue
+            if not self._live(entry):
+                continue
+            ns = (rec["team_id"], rec["route_key"])
+            bucket = self._exact.setdefault(ns, {})
+            old = bucket.get(entry.key)
+            if old is not None and old in self._vectors.get(ns, []):
+                self._vectors[ns].remove(old)
+            bucket[entry.key] = entry
+            rec_emb = rec.get("embedder") or ""
+            if not rec_emb or not current_emb or rec_emb == current_emb:
+                vecs = self._vectors.setdefault(ns, [])
+                vecs.append(entry)
+                while len(vecs) > self.max_per_namespace:
+                    victim = vecs.pop(0)
+                    bucket.pop(victim.key, None)
+            loaded += 1
+        if loaded:
+            log.info("semantic cache hydrated %s persisted entries", loaded)
+        return loaded
 
     def note_bypass(self, team_id: str, reason: str) -> None:
         st = self._stat(team_id)
@@ -351,6 +447,7 @@ class SemanticCache:
             served = st.hits_exact + st.hits_semantic
             return {"hits_exact": st.hits_exact, "hits_semantic": st.hits_semantic,
                     "misses": st.misses, "stores": st.stores,
+                    "embed_skipped": st.embed_skipped,
                     "bypasses": dict(st.bypasses),
                     "hit_rate": round(served / total, 4) if total else 0.0}
         if team_id is not None:
@@ -361,6 +458,7 @@ class SemanticCache:
             agg.hits_semantic += st.hits_semantic
             agg.misses += st.misses
             agg.stores += st.stores
+            agg.embed_skipped += st.embed_skipped
             for k, v in st.bypasses.items():
                 agg.bypasses[k] = agg.bypasses.get(k, 0) + v
         return one(agg)

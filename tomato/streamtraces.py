@@ -46,6 +46,7 @@ class RedisStreamTracePipeline:
         self.written = 0
         self._pending: set = set()
         self._task: asyncio.Task | None = None
+        self._stopping = False
 
     def _redis(self):
         if self._client is None:
@@ -81,6 +82,18 @@ class RedisStreamTracePipeline:
         task.add_done_callback(self._pending.discard)
         return True
 
+    async def enqueue_awaited(self, record: TraceRecord) -> None:
+        """Durable-before-return variant of enqueue() (Phase 9.1 ledger
+        intent): XADDs and awaits the Redis ack, so the pending ledger row
+        is on the stream BEFORE the provider call it reserves budget for.
+        Raises on failure — callers fall back to fire-and-forget enqueue().
+        A timeout-cancelled XADD may still land server-side; duplicates are
+        harmless (pending rows upsert by request_id in the store)."""
+        payload = json.dumps(dataclasses.asdict(record), ensure_ascii=False)
+        await self._redis().xadd(self.stream, {"r": payload},
+                                 maxlen=self._maxlen, approximate=True)
+        self.enqueued += 1
+
     async def start(self) -> None:
         if self._task is not None:
             return
@@ -93,12 +106,22 @@ class RedisStreamTracePipeline:
         self._task = asyncio.create_task(self._consume())
 
     async def stop(self) -> None:
+        # Ask the consumer loop to exit at its next poll boundary first:
+        # cancelling a task blocked in XREADGROUP does NOT reliably
+        # interrupt it (redis-py/fakeredis may keep the blocked read alive
+        # indefinitely — observed hang in stop() with modern fakeredis).
+        # Grace-wait, then cancel as a fallback, and never hang shutdown.
+        self._stopping = True
         if self._task is not None:
-            self._task.cancel()
+            task = self._task
             try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+                await asyncio.wait_for(asyncio.shield(task), timeout=3.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                task.cancel()
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+                except Exception:  # noqa: BLE001 — shutdown must not hang
+                    pass
             self._task = None
         if self._pending:
             await asyncio.gather(*list(self._pending), return_exceptions=True)
@@ -124,7 +147,7 @@ class RedisStreamTracePipeline:
 
     async def _consume(self) -> None:
         r = self._redis()
-        while True:
+        while not self._stopping:
             try:
                 res = await r.xreadgroup(self.group, self._consumer,
                                          {self.stream: ">"},
@@ -180,3 +203,54 @@ async def read_shared_breakers(client, key: str = BREAKERS_KEY) -> dict:
         return d.get("breakers", {}) if isinstance(d, dict) else {}
     except Exception:  # noqa: BLE001
         return {}
+
+
+# --------------------------------------------------------------------------
+# Phase 9: Redis-authoritative breaker probe claims
+# --------------------------------------------------------------------------
+_RELEASE_PROBE_LUA = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+  return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
+
+class RedisProbeBackend:
+    """Cluster-wide half-open probe lease over sync Redis (Phase 9).
+
+    Exactly one replica may probe a half-open provider at a time: the
+    claim is `SET tomato:probe:{provider} <token> NX EX <ttl>` (atomic),
+    released by the probing replica when it records a verdict (or by
+    release() on non-health failures), and auto-expires if the prober
+    crashes. Sync client: called only on half-open transitions (rare),
+    never on the closed hot path; short socket timeouts keep a Redis
+    hiccup from stalling admission.
+    """
+
+    def __init__(self, redis_url: str | None = None, client=None,
+                 ttl_s: int = 70):
+        self._url = redis_url
+        self._client = client
+        self._client_owned = False
+        self._ttl_s = int(ttl_s)
+
+    def _redis(self):
+        if self._client is None:
+            import redis as sync_redis
+            self._client = sync_redis.Redis.from_url(
+                self._url, decode_responses=True,
+                socket_connect_timeout=0.5, socket_timeout=0.5)
+            self._client_owned = True
+        return self._client
+
+    def claim_probe(self, name: str, token: str) -> bool:
+        return bool(self._redis().set(f"tomato:probe:{name}", token,
+                                      nx=True, ex=self._ttl_s))
+
+    def release_probe(self, name: str, token: str) -> None:
+        try:
+            self._redis().eval(_RELEASE_PROBE_LUA, 1,
+                               f"tomato:probe:{name}", token)
+        except Exception:  # noqa: BLE001 — lease TTL is the backstop
+            pass

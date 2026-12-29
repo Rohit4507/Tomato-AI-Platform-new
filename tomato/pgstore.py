@@ -7,9 +7,12 @@ in-memory. Design:
   changes (new team, new budget, revoke) land without a deploy.
 - authenticate() reads only the cache (no DB hit on the hot path).
 - Traces are written by the trace worker in batches.
-- Vectors: pgvector is used when the deployment image provides it
-  (docker-compose uses pgvector/pgvector). The semantic cache keeps its
-  own in-memory vector index either way — see cache.py.
+- Vectors: semantically-cached responses persist to the `cache_entries`
+  table (PostgresCachePersistence, Phase 9) — a pgvector `vector(384)`
+  column (+ HNSW cosine index) when the pgvector extension is available,
+  with a JSONB embedding fallback for other dimensions/servers. The
+  gateway still serves lookups from its in-memory index, hydrated from
+  Postgres at startup — see cache.py.
 All DB calls are synchronous psycopg, always invoked via asyncio.to_thread
 or from the trace worker's threadpool, never on the event loop.
 """
@@ -59,6 +62,9 @@ _TEAMS_MIGRATIONS = [
 ]
 _TRACES_MIGRATIONS = [
     "ALTER TABLE traces ADD COLUMN IF NOT EXISTS ab_bucket TEXT",
+    # Ledger-before-call (Phase 9)
+    "ALTER TABLE traces ADD COLUMN IF NOT EXISTS ledger_status TEXT NOT NULL DEFAULT 'settled'",
+    "ALTER TABLE traces ADD COLUMN IF NOT EXISTS reserved_cost_micro_inr BIGINT NOT NULL DEFAULT 0",
 ]
 
 _TRACES_DDL = """
@@ -84,7 +90,9 @@ CREATE TABLE IF NOT EXISTS traces (
     error_code TEXT,
     prompt_preview TEXT DEFAULT '',
     prompt_id TEXT,
-    prompt_version INTEGER
+    prompt_version INTEGER,
+    ledger_status TEXT NOT NULL DEFAULT 'settled',
+    reserved_cost_micro_inr BIGINT NOT NULL DEFAULT 0
 )"""
 _TRACES_IDX = "CREATE INDEX IF NOT EXISTS traces_team_ts_idx ON traces (team_id, ts)"
 
@@ -297,19 +305,35 @@ class PostgresTraceStore:
             conn.execute(_TRACES_IDX)
             conn.commit()
 
+    _UPSERT_COLS = ("ts, team_id, route, requested_model, provider, model, attempts, "
+                    "prompt_tokens, completion_tokens, total_tokens, cost_micro_inr, "
+                    "latency_ms, overhead_ms, cache_status, ab_bucket, fallback, status, "
+                    "error_code, prompt_preview, prompt_id, prompt_version, "
+                    "ledger_status, reserved_cost_micro_inr")
+
     def _write_sync(self, records: list[TraceRecord]) -> None:
+        # Ledger upsert (Phase 9): the pending row written before the provider
+        # call is replaced by the settled final record (same request_id).
+        # The WHERE guard ensures a settled row can never regress to pending
+        # (late redelivery), while redelivered settled rows overwrite idempotently.
         sql = ("INSERT INTO traces (request_id, ts, team_id, route, requested_model, "
                "provider, model, attempts, prompt_tokens, completion_tokens, "
                "total_tokens, cost_micro_inr, latency_ms, overhead_ms, cache_status, "
                "ab_bucket, fallback, status, error_code, prompt_preview, prompt_id, "
-               "prompt_version) VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,"
-               "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT (request_id) DO NOTHING")
+               "prompt_version, ledger_status, reserved_cost_micro_inr) "
+               "VALUES (%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,"
+               "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+               "ON CONFLICT (request_id) DO UPDATE SET "
+               + ", ".join(f"{c}=EXCLUDED.{c}" for c in self._UPSERT_COLS.split(", "))
+               + " WHERE traces.ledger_status = 'pending' "
+                 "OR EXCLUDED.ledger_status = 'settled'")
         rows = [(r.request_id, r.ts, r.team_id, r.route, r.requested_model,
                  r.provider, r.model, _jdumps(r.attempts), r.prompt_tokens,
                  r.completion_tokens, r.total_tokens, r.cost_micro_inr,
                  r.latency_ms, r.overhead_ms, r.cache_status, r.ab_bucket, r.fallback,
                  r.status, r.error_code, r.prompt_preview, r.prompt_id,
-                 r.prompt_version) for r in records]
+                 r.prompt_version, r.ledger_status,
+                 int(r.reserved_cost_micro_inr or 0)) for r in records]
         with _connect(self._dsn) as conn:
             with conn.cursor() as cur:
                 cur.executemany(sql, rows)
@@ -335,7 +359,8 @@ class PostgresTraceStore:
         sql = ("SELECT request_id, ts, team_id, route, requested_model, provider, "
                "model, attempts, prompt_tokens, completion_tokens, total_tokens, "
                "cost_micro_inr, latency_ms, overhead_ms, cache_status, ab_bucket, fallback, "
-               "status, error_code, prompt_preview, prompt_id, prompt_version "
+               "status, error_code, prompt_preview, prompt_id, prompt_version, "
+               "ledger_status, reserved_cost_micro_inr "
                "FROM traces")
         params: list = []
         if team_id:
@@ -350,7 +375,7 @@ class PostgresTraceStore:
                 "completion_tokens", "total_tokens", "cost_micro_inr",
                 "latency_ms", "overhead_ms", "cache_status", "ab_bucket", "fallback",
                 "status", "error_code", "prompt_preview", "prompt_id",
-                "prompt_version"]
+                "prompt_version", "ledger_status", "reserved_cost_micro_inr"]
         return [{k: _s(v) for k, v in zip(cols, r)} for r in rows]
 
     async def recent(self, limit: int = 50, team_id: str | None = None) -> list[dict]:
@@ -361,7 +386,7 @@ class PostgresTraceStore:
                "model, attempts, prompt_tokens, completion_tokens, total_tokens, "
                "cost_micro_inr, latency_ms, overhead_ms, cache_status, ab_bucket, "
                "fallback, status, error_code, prompt_preview, prompt_id, "
-               "prompt_version FROM traces")
+               "prompt_version, ledger_status, reserved_cost_micro_inr FROM traces")
         clauses, params = [], []
         if team_id:
             clauses.append("team_id=%s"); params.append(team_id)
@@ -382,7 +407,7 @@ class PostgresTraceStore:
                 "completion_tokens", "total_tokens", "cost_micro_inr",
                 "latency_ms", "overhead_ms", "cache_status", "ab_bucket",
                 "fallback", "status", "error_code", "prompt_preview",
-                "prompt_id", "prompt_version"]
+                "prompt_id", "prompt_version", "ledger_status", "reserved_cost_micro_inr"]
         return [{k: _s(v) for k, v in zip(cols, r)} for r in rows]
 
     async def query(self, limit: int = 50, team_id: str | None = None,
@@ -390,6 +415,71 @@ class PostgresTraceStore:
                     request_id: str | None = None) -> list[dict]:
         return await asyncio.to_thread(self._query_sync, limit, team_id,
                                        status, provider, request_id)
+
+    def _ledger_sync(self, team_id, pending_limit) -> dict:
+        teams: dict[str, dict] = {}
+        where, params = ("WHERE team_id=%s", [team_id]) if team_id else ("", [])
+        agg_sql = ("SELECT team_id, "
+                   "COALESCE(SUM(CASE WHEN COALESCE(ledger_status,'settled')='settled' "
+                   "THEN cost_micro_inr ELSE 0 END),0), "
+                   "COALESCE(SUM(CASE WHEN ledger_status='pending' "
+                   "THEN reserved_cost_micro_inr ELSE 0 END),0), "
+                   "SUM(CASE WHEN COALESCE(ledger_status,'settled')='settled' THEN 1 ELSE 0 END), "
+                   "SUM(CASE WHEN ledger_status='pending' THEN 1 ELSE 0 END), "
+                   "COALESCE(SUM(CASE WHEN COALESCE(ledger_status,'settled')='settled' "
+                   "THEN total_tokens ELSE 0 END),0) "
+                   "FROM traces " + where + " GROUP BY team_id")
+        pend_sql = ("SELECT request_id, ts, team_id, route, requested_model, provider, "
+                    "model, attempts, prompt_tokens, completion_tokens, total_tokens, "
+                    "cost_micro_inr, latency_ms, overhead_ms, cache_status, ab_bucket, "
+                    "fallback, status, error_code, prompt_preview, prompt_id, "
+                    "prompt_version, ledger_status, reserved_cost_micro_inr FROM traces "
+                    "WHERE ledger_status='pending'")
+        pend_params = list(params)
+        if team_id:
+            pend_sql += " AND team_id=%s"
+        pend_sql += " ORDER BY ts DESC LIMIT %s"
+        pend_params.append(pending_limit)
+        cols = ["request_id", "ts", "team_id", "route", "requested_model", "provider",
+                "model", "attempts", "prompt_tokens", "completion_tokens", "total_tokens",
+                "cost_micro_inr", "latency_ms", "overhead_ms", "cache_status", "ab_bucket",
+                "fallback", "status", "error_code", "prompt_preview", "prompt_id",
+                "prompt_version", "ledger_status", "reserved_cost_micro_inr"]
+        with _connect(self._dsn) as conn:
+            for tid, settled, pend, scount, pcount, stoks in conn.execute(agg_sql, params).fetchall():
+                g = {"settled_micro_inr": int(settled or 0),
+                     "pending_micro_inr": int(pend or 0),
+                     "settled_count": int(scount or 0),
+                     "pending_count": int(pcount or 0),
+                     "settled_tokens": int(stoks or 0)}
+                g["effective_micro_inr"] = g["settled_micro_inr"] + g["pending_micro_inr"]
+                teams[_s(tid)] = g
+            pending = [{k: _s(v) for k, v in zip(cols, r)}
+                       for r in conn.execute(pend_sql, pend_params).fetchall()]
+        return {"teams": teams, "pending": pending}
+
+    def _sweep_sync(self, older_than_s, now) -> int:
+        cutoff = now - older_than_s
+        with _connect(self._dsn) as conn:
+            cur = conn.execute(
+                "UPDATE traces SET ledger_status='settled', "
+                "cost_micro_inr=reserved_cost_micro_inr "
+                "WHERE ledger_status='pending' AND ts < %s", (cutoff,))
+            n = cur.rowcount
+            conn.commit()
+        return int(n or 0)
+
+    async def sweep_orphans(self, older_than_s: float = 120.0,
+                            now: float | None = None) -> int:
+        """Settle stale pending rows at their reserved estimate
+        (Phase 9.1 orphan sweep; see tomato/ledger.py)."""
+        return await asyncio.to_thread(
+            self._sweep_sync, older_than_s,
+            time.time() if now is None else now)
+
+    async def ledger_summary(self, team_id: str | None = None,
+                             pending_limit: int = 50) -> dict:
+        return await asyncio.to_thread(self._ledger_sync, team_id, pending_limit)
 
     def _aggregate_sync(self, since_ts):
         sql = ("SELECT team_id, provider, model, status, latency_ms, "
@@ -744,3 +834,164 @@ class PostgresShadowStore:
     async def count(self) -> int:
         recs = await asyncio.to_thread(self._all_sync)
         return len(recs)
+
+
+# --------------------------------------------------------------------------
+# Phase 9: pgvector-persisted semantic cache
+# --------------------------------------------------------------------------
+_CACHE_DDL_VECTOR = """
+CREATE TABLE IF NOT EXISTS cache_entries (
+    team_id TEXT NOT NULL,
+    route_key TEXT NOT NULL,
+    exact_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL DEFAULT '',
+    embedder TEXT NOT NULL DEFAULT '',
+    embedding vector(384),
+    embedding_json JSONB,
+    response JSONB NOT NULL,
+    created_at DOUBLE PRECISION NOT NULL,
+    ttl_s DOUBLE PRECISION NOT NULL DEFAULT 3600,
+    PRIMARY KEY (team_id, route_key, exact_key)
+)"""
+
+_CACHE_DDL_PLAIN = """
+CREATE TABLE IF NOT EXISTS cache_entries (
+    team_id TEXT NOT NULL,
+    route_key TEXT NOT NULL,
+    exact_key TEXT NOT NULL,
+    fingerprint TEXT NOT NULL DEFAULT '',
+    embedder TEXT NOT NULL DEFAULT '',
+    embedding_json JSONB,
+    response JSONB NOT NULL,
+    created_at DOUBLE PRECISION NOT NULL,
+    ttl_s DOUBLE PRECISION NOT NULL DEFAULT 3600,
+    PRIMARY KEY (team_id, route_key, exact_key)
+)"""
+
+_CACHE_VEC_IDX = ("CREATE INDEX IF NOT EXISTS cache_entries_vec_idx "
+                  "ON cache_entries USING hnsw (embedding vector_cosine_ops)")
+
+
+class PostgresCachePersistence:
+    """Write-through persistence for SemanticCache (Phase 9).
+
+    Entries are stored as exact-key + response JSON with the embedding in a
+    pgvector `vector(384)` column (HNSW cosine index) when the extension is
+    available; other dimensions (e.g. a 1536-dim API embedder) or servers
+    without pgvector fall back to a JSONB embedding column. Either way the
+    gateway hydrates its in-memory index from here at startup, so cached
+    answers survive restarts. All methods are sync psycopg — callers use
+    asyncio.to_thread (see tomato/cache.py).
+    """
+
+    def __init__(self, dsn: str):
+        self._dsn = dsn
+        self._has_vector = False
+
+    def ensure_schema(self) -> None:
+        with _connect(self._dsn) as conn:
+            try:
+                conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                conn.execute(_CACHE_DDL_VECTOR)
+                conn.commit()
+                self._has_vector = True
+            except Exception as e:  # noqa: BLE001 — JSONB fallback keeps us working
+                conn.rollback()
+                log.warning("pgvector unavailable (%s) — cache embeddings as JSONB", e)
+                conn.execute(_CACHE_DDL_PLAIN)
+                conn.commit()
+                self._has_vector = False
+            try:  # Phase 9.1: embedder dim/name safety on existing tables
+                conn.execute("ALTER TABLE cache_entries ADD COLUMN IF NOT EXISTS "
+                             "embedder TEXT NOT NULL DEFAULT ''")
+                conn.commit()
+            except Exception as e:  # noqa: BLE001
+                conn.rollback()
+                log.warning("cache embedder column migration skipped: %s", e)
+            if self._has_vector:
+                try:
+                    conn.execute(_CACHE_VEC_IDX)
+                    conn.commit()
+                except Exception as e:  # noqa: BLE001 — index is an optimisation
+                    conn.rollback()
+                    log.warning("cache HNSW index skipped: %s", e)
+
+    def save(self, rec: dict) -> None:
+        vec = rec.get("vector") or None
+        vec_txt = None
+        vec_json = None
+        if vec is not None:
+            if self._has_vector and len(vec) == 384:
+                vec_txt = json.dumps([float(x) for x in vec])
+            else:
+                vec_json = _jdumps(vec)
+        if self._has_vector:
+            sql = ("INSERT INTO cache_entries (team_id, route_key, exact_key, "
+                   "fingerprint, embedder, embedding, embedding_json, response, created_at, ttl_s) "
+                   "VALUES (%s,%s,%s,%s,%s,%s::vector,%s::jsonb,%s::jsonb,%s,%s) "
+                   "ON CONFLICT (team_id, route_key, exact_key) DO UPDATE SET "
+                   "fingerprint=EXCLUDED.fingerprint, embedder=EXCLUDED.embedder, "
+                   "embedding=EXCLUDED.embedding, "
+                   "embedding_json=EXCLUDED.embedding_json, response=EXCLUDED.response, "
+                   "created_at=EXCLUDED.created_at, ttl_s=EXCLUDED.ttl_s")
+            params = (rec["team_id"], rec["route_key"], rec["exact_key"],
+                      rec.get("fingerprint", ""), rec.get("embedder", ""), vec_txt, vec_json,
+                      _jdumps(rec["response"]), float(rec["created_at"]),
+                      float(rec.get("ttl_s") or 3600))
+        else:
+            sql = ("INSERT INTO cache_entries (team_id, route_key, exact_key, "
+                   "fingerprint, embedder, embedding_json, response, created_at, ttl_s) "
+                   "VALUES (%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb,%s,%s) "
+                   "ON CONFLICT (team_id, route_key, exact_key) DO UPDATE SET "
+                   "fingerprint=EXCLUDED.fingerprint, embedder=EXCLUDED.embedder, "
+                   "embedding_json=EXCLUDED.embedding_json, response=EXCLUDED.response, "
+                   "created_at=EXCLUDED.created_at, ttl_s=EXCLUDED.ttl_s")
+            params = (rec["team_id"], rec["route_key"], rec["exact_key"],
+                      rec.get("fingerprint", ""), rec.get("embedder", ""), vec_json,
+                      _jdumps(rec["response"]), float(rec["created_at"]),
+                      float(rec.get("ttl_s") or 3600))
+        with _connect(self._dsn) as conn:
+            conn.execute(sql, params)
+            conn.commit()
+
+    def load_all(self) -> list[dict]:
+        cols = ("team_id, route_key, exact_key, fingerprint, "
+                "embedding_json, response, created_at, ttl_s, embedder")
+        with _connect(self._dsn) as conn:
+            try:  # prune expired rows opportunistically
+                conn.execute(
+                    "DELETE FROM cache_entries WHERE created_at + ttl_s < %s",
+                    (time.time(),))
+                conn.commit()
+            except Exception:  # noqa: BLE001
+                conn.rollback()
+            if self._has_vector:
+                rows = conn.execute(
+                    f"SELECT {cols}, embedding::text FROM cache_entries "
+                    "ORDER BY created_at").fetchall()
+            else:
+                rows = conn.execute(
+                    f"SELECT {cols} FROM cache_entries ORDER BY created_at").fetchall()
+        out = []
+        for r in rows:
+            team_id, route_key, exact_key, fp, emb_json, resp, created, ttl = r[:8]
+            emb_name = r[8] if len(r) > 8 else ""
+            vec = None
+            if emb_json:
+                vec = [float(x) for x in emb_json]
+            elif len(r) > 9 and r[9]:
+                txt = r[9].strip().lstrip("[").rstrip("]")
+                vec = [float(x) for x in txt.split(",")] if txt else None
+            out.append({"team_id": _s(team_id), "route_key": _s(route_key),
+                        "exact_key": _s(exact_key), "fingerprint": _s(fp),
+                        "embedder": _s(emb_name) if emb_name else "",
+                        "vector": vec, "response": resp,
+                        "created_at": float(created), "ttl_s": float(ttl)})
+        return out
+
+    def delete(self, team_id: str, route_key: str, exact_key: str) -> None:
+        with _connect(self._dsn) as conn:
+            conn.execute("DELETE FROM cache_entries WHERE team_id=%s "
+                         "AND route_key=%s AND exact_key=%s",
+                         (team_id, route_key, exact_key))
+            conn.commit()
