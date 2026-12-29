@@ -5,11 +5,10 @@ budgets, semantic cache, guardrails, prompt registry, evals and async tracing �
 refund-resolution agent that only talks to LLMs through this gateway.
 
 **Plan:** [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) — phases, files, acceptance gates.
-**Status:** Phases 1–9 implemented (gateway core, routing/resilience, guardrails/cache/
+**Status:** Phases 1–8 implemented (gateway core, routing/resilience, guardrails/cache/
 persistence, control plane/prompts/evals, refund agent, dashboard/shadow/A-B/MCP/load test,
-Redis-Streams durability + Render/Vercel deployment, judge mode + cache burst guard,
-pgvector cache persistence + Redis-authoritative breakers + ledger-before-call budgets).
-112 tests (`pytest -q`; CI runs the full suite against a real pgvector Postgres on every push).
+Redis-Streams durability + Render/Vercel deployment, judge mode + cache burst guard).
+94 tests (`pytest -q`: 91 pass locally, 3 Postgres-backed tests skip without a local Postgres; CI runs the suite on every push).
 **Architecture:** [ARCHITECTURE.md](ARCHITECTURE.md) — diagrams, data model, trade-offs.
 
 ## Live demo & test logins (works in incognito, no signup)
@@ -273,39 +272,17 @@ unlicensed; no code copied):
   blocked XREADGROUP can wait forever with modern redis-py/fakeredis):
   poll-boundary exit + grace wait.
 
-## Phase 9: authoritative shared state (ideas adapted from competitor gateways, rewritten)
-
-- **pgvector-persisted semantic cache** (`tomato/pgstore.py`
-  `PostgresCachePersistence`): exact key + response JSON + embedding in a
-  `vector(384)` column with an HNSW cosine index (JSONB fallback for other
-  dimensions/servers). Write-through on store; hydrated into the in-memory
-  index at startup — cached answers now survive restarts.
-- **Redis-authoritative breakers**: open/hard-disable decisions and the
-  single half-open probe are cluster decisions — trips propagate between
-  replicas in ≤0.5 s (`tomato:probe:{provider}` SET NX EX lease; snapshot
-  sync loop), while per-replica window counters stay local. No Redis → the
-  original per-process semantics, unchanged.
-- **Ledger-before-call budgets** (`tomato/ledger.py`): every provider-bound
-  request first persists a *pending* trace row carrying the reserved
-  worst-case estimate, then upserts the same `request_id` to *settled* with
-  actuals. A crash mid-call leaves known reserved spend — never unknown
-  spend. `GET /admin/ledger` shows settled + pending per team;
-  `POST /admin/ledger/rebuild` (and boot) re-seeds budget counters from the
-  ledger after a Redis flush — never overwriting live counters.
-- **CI now runs against real Postgres** (pgvector service): the Phase 3/4/6
-  stores and the Phase 9 ledger/pgvector tests execute instead of skipping.
-
 ## Feature status
 
 | Area | Status |
 |---|---|
 | OpenAI-compatible `POST /v1/chat/completions` (streaming SSE, tools), `GET /v1/models`, `GET /v1/usage` | ✅ Implemented |
 | Routing policies (cheapest / fastest Peak-EWMA / best-quality), fallback, `X-Tomato-Chaos` | ✅ Implemented |
-| Circuit breakers, one retry, provider fallback | ✅ Implemented (Redis-authoritative open/probe decisions; local windows — Phase 9) |
+| Circuit breakers, one retry, provider fallback | ✅ Implemented (state per-process; snapshots shared via Redis) |
 | Atomic budgets: RPM + ₹ + token budget (Redis Lua reserve/settle) | ✅ Implemented |
 | PII redaction/restore (Aadhaar Verhoeff, PAN, Luhn, UPI, IFSC, phones, Devanagari digits + spoken Hindi/English digit words, spoken email) | ✅ Implemented |
 | Blocked topics + JSON-schema validation with one repair retry | ✅ Implemented |
-| Semantic cache with entity guard (exact + cosine) + burst guard (`embed_skipped`) | ✅ Implemented (pgvector-persisted, hydrated at startup — Phase 9) |
+| Semantic cache with entity guard (exact + cosine) + burst guard (`embed_skipped`) | ✅ Implemented (vectors in-process; pgvector is next) |
 | Postgres persistence (teams, traces, prompts, evals, shadow) + in-memory fallback | ✅ Implemented |
 | Durable tracing: Redis Streams consumer group, ack-after-write | ✅ Implemented |
 | Prompt registry (immutable versions, production label, flip-to-promote) | ✅ Implemented |
@@ -314,13 +291,12 @@ unlicensed; no code copied):
 | Metrics/traces APIs, shadow traffic, A/B routing | ✅ Implemented |
 | MCP server (`POST /mcp`, 6 read-only tools) + stdio shim | ✅ Implemented |
 | Reference refund agent (`lookup_order` / `issue_refund` / `escalate_to_human`, ₹5,000 policy) | ✅ Implemented |
-| Load test (`scripts/loadtest.py`, 50-way, both-phases gate) + 112 pytest tests + CI (real pgvector Postgres) | ✅ Implemented |
+| Load test (`scripts/loadtest.py`, 50-way, both-phases gate) + 94 pytest tests + CI | ✅ Implemented |
 | Read-only judge token (`JUDGE_TOKEN`): dashboard/MCP browsing, mutations 403 | ✅ Implemented (Phase 8) |
 | Cache calibration (`scripts/calibrate_cache.py`) + demo seeder (`scripts/seed_demo.py`) | ✅ Implemented (Phase 8) |
 | Deployment: Docker Compose, Render blueprint (`render.yaml`), live Vercel demo | ✅ Implemented |
-| Multi-replica shared breaker state (authoritative) | ✅ Implemented (Phase 9: ≤0.5 s trip propagation + single shared probe lease) |
-| pgvector-persisted semantic vectors | ✅ Implemented (Phase 9: `cache_entries` table, write-through + startup hydration) |
-| Ledger-before-call spend records + budget rebuild from ledger | ✅ Implemented (Phase 9: `/admin/ledger`, `/admin/ledger/rebuild`) |
+| Multi-replica shared breaker state (authoritative) | ⚠️ Partial — snapshots published to Redis, not yet authoritative |
+| pgvector-persisted semantic vectors | ⚠️ Partial — schema targets pgvector image; vectors in-process in v1 |
 
 Known limitations are listed under "Honest limitations" below and in ARCHITECTURE.md.
 

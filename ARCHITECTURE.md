@@ -134,8 +134,7 @@ in-process queue with the same contract is used (dev/tests).
 | Table | Key / identity | Contents |
 |---|---|---|
 | `teams` | `id` PK, `api_key_hash` UNIQUE (SHA-256 digest only — plaintext keys are never stored) | name, key prefix for display, rpm, budget (₹ + micro-INR), token budget, blocked topics, routing policy, cache threshold/TTL, shadow/A-B config, created_at |
-| `traces` | `request_id` PK (makes stream redelivery idempotent; pending→settled upsert for the ledger) | ts, team, route/requested+served model/provider, attempts JSONB, prompt/completion tokens, cost micro-INR, latency + overhead ms, cache status, A/B bucket, fallback, status/error, prompt preview + `prompt_id@version`, `ledger_status` + `reserved_cost_micro_inr` (Phase 9) |
-| `cache_entries` | (`team_id`, `route_key`, `exact_key`) PK | embedding as pgvector `vector(384)` (+ HNSW cosine index) or JSONB fallback, response JSONB, fingerprint, created_at + TTL (Phase 9) |
+| `traces` | `request_id` PK (makes stream redelivery idempotent) | ts, team, route/requested+served model/provider, attempts JSONB, prompt/completion tokens, cost micro-INR, latency + overhead ms, cache status, A/B bucket, fallback, status/error, prompt preview + `prompt_id@version` |
 | `prompts` | (`id`, `version`) composite PK — versions are immutable | template, variable list, description, created_at |
 | `prompt_labels` | `id` PK | the `production` pointer (label flip = promotion, no deploy) |
 | `eval_datasets` | `name` PK | cases JSONB (input/messages/variables/expected) |
@@ -150,18 +149,11 @@ in-process queue with the same contract is used (dev/tests).
 - `tomato:traces` — Redis Stream (consumer group `tomato-trace-writers`,
   MAXLEN ~100k); acked only after the Postgres batch write succeeds.
 - `tomato:breakers` — breaker snapshot hash with 30 s TTL, published every 10 s
-  for cluster visibility in `/admin/console`; a 0.5 s sync loop also imports
-  peer snapshots so trips propagate cluster-wide (Phase 9).
-- `tomato:probe:{provider}` — half-open probe lease (`SET NX EX`, token-checked
-  release): exactly one replica probes a recovering provider at a time (Phase 9).
+  for cluster visibility in `/admin/console`.
 
-**In-process:** breaker window counters and Peak-EWMA TTFT estimates stay
-per-process (they only decide when a breaker trips). The decisions that must
-be shared are authoritative: open/hard-disable states propagate via the
-`tomato:breakers` snapshots (≤0.5 s sync loop) and exactly one replica may
-hold a half-open probe (`tomato:probe:{provider}` lease, Phase 9). Semantic
-cache entries persist to `cache_entries` when `DATABASE_URL` is set and are
-hydrated into memory at startup; the lookup hot path never touches Postgres.
+**In-process only (v1):** semantic-cache vectors + exact-hash entries, breaker
+state, Peak-EWMA TTFT estimates. Documented limits of this choice are under
+"Scaling notes".
 
 ## Module map
 
@@ -177,8 +169,7 @@ hydrated into memory at startup; the lookup hot path never touches Postgres.
 | `tomato/cache.py` | Exact + semantic cache with entity guard + burst guard |
 | `tomato/prompts.py` / `evals.py` | Immutable prompt versions + `production` label; gateway-true eval runner (accuracy/latency/cost per prompt×model, fallback off) |
 | `tomato/shadow.py` | Background candidate re-runs, agreement + token-Jaccard similarity |
-| `tomato/streamtraces.py` | Redis Streams trace transport + breaker snapshot publishing + probe-lease backend |
-| `tomato/ledger.py` | Ledger-before-call summary + budget rebuild from the durable ledger (Phase 9) |
+| `tomato/streamtraces.py` | Redis Streams trace transport + breaker snapshot publishing |
 | `tomato/mcp.py` | MCP JSON-RPC: `top_spending_team`, `team_spend`, `error_rate`, `provider_health`, `cache_stats`, `recent_traces` |
 | `tomato/agent.py` + `orders.py` | Refund agent: gateway-only LLM calls, guardrailed tools on mock orders, deterministic policy (₹5,000 agent limit → escalate), per-turn trace linking |
 | `tomato/static/admin.html` | Single-file console (sidebar UI, charts, 7 s auto-refresh) |
@@ -236,22 +227,18 @@ Local development is the same image via `docker compose up --build`
   delivery with `request_id` PK idempotency survives crashes; cost is an extra
   hop before traces are queryable. Without Redis the in-process queue keeps the
   same never-block contract for dev/tests.
-- **Per-process windows + Redis-authoritative decisions (Phase 9)** — window
-  counters stay local (fast, no hot-path Redis), but open/hard-disable state
-  and the single half-open probe are cluster-authoritative: a trip on one
-  replica stops traffic everywhere within 0.5 s, and recovery probes happen
-  exactly once across the fleet instead of once per replica.
+- **Per-process breakers + shared snapshots vs Redis-authoritative breakers** —
+  local state is fastest and simplest; snapshots give cluster visibility now,
+  authoritative shared state is the documented next step for horizontal scale.
 - **Burst guard (cap concurrent embeds, skip the rest) vs unbounded queue** —
   bounding beats queueing: a skipped semantic lookup costs one provider call,
   a queued one costs the 50 ms overhead budget *and* the provider call.
   Cost: some cacheable requests miss during bursts (visible via
   `embed_skipped`).
-- **In-process FastEmbed + persisted vectors (Phase 9)** — vectors are
-  written through to pgvector (`vector(384)` + HNSW, JSONB fallback) and
-  hydrated into the in-memory index at startup, so restarts keep the cache
-  while lookups stay in-process fast. Measured cost of local FastEmbed is
-  CPU contention at 50-way concurrency (464 ms p95 vs <1 ms pure gateway
-  path); production path: API embedder or dedicated service.
+- **In-process FastEmbed + in-memory vectors vs API embedder + pgvector** —
+  zero-config local dev and privacy; measured cost is CPU contention at 50-way
+  concurrency (464 ms p95 vs <1 ms pure gateway path). Production path: API
+  embedder or dedicated service, pgvector schema already in place.
 - **One image, `SERVICE_ROLE=all` vs split gateway/worker/control services** —
   one-command demo and one deployable for a hackathon; the split-service split
   points (stream consumer, prompt/eval stores) are already isolated if scale

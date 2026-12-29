@@ -1,5 +1,4 @@
 """Phase 3: PII redaction, JSON-schema repair, semantic cache, traces, Postgres."""
-import os
 import asyncio
 import copy
 import json
@@ -437,8 +436,7 @@ def test_trace_preview_has_no_raw_pii():
 
 
 # -------------------------------------------------------------------- Postgres
-PG_DSN = os.environ.get("TOMATO_TEST_PG_DSN",
-                      "host=/tmp port=5433 user=postgres dbname=postgres")
+PG_DSN = "host=/tmp port=5433 user=postgres dbname=postgres"
 
 
 def _pg_available() -> bool:

@@ -29,7 +29,6 @@ from .cache import SemanticCache, make_embedder, messages_to_text, skip_reason
 from .config import Settings
 from .evals import MemoryEvalStore, execute_run, new_run_id
 from .executor import AllProvidersFailed, ClientError, Executor
-from .ledger import rebuild_budgets_from_ledger
 from .limiter import Admission, make_limiter
 from .mcp import handle_rpc as mcp_handle_rpc
 from .orders import OrderStore
@@ -41,8 +40,7 @@ from .router import Router, parse_chaos
 from .schemas import response_format_schema, schema_error, validate as schema_validate
 from .shadow import MemoryShadowStore, ShadowRecord, jaccard
 from .store import Store, Team
-from .streamtraces import (RedisProbeBackend, RedisStreamTracePipeline,
-                             publish_breakers, read_shared_breakers)
+from .streamtraces import RedisStreamTracePipeline, publish_breakers, read_shared_breakers
 from .traces import MemoryTraceStore, TracePipeline, TraceRecord
 
 log = logging.getLogger("tomato.gateway")
@@ -215,38 +213,14 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                prompt_registry=None, eval_store=None) -> FastAPI:
     settings = settings or Settings.from_env()
     providers = providers if providers is not None else default_providers(settings)
-    # Phase 9: Redis-authoritative breaker probe claims (one half-open probe
-    # cluster-wide). Local breaker windows stay per-process; open state
-    # propagates via the sync loop in lifespan. Skipped when the caller
-    # injects its own router.
-    probe_backend = None
-    if router is None and settings.redis_url:
-        try:
-            probe_backend = RedisProbeBackend(settings.redis_url)
-        except Exception as e:  # noqa: BLE001 — local semantics remain correct
-            log.warning("breaker probe backend unavailable (%s) — local probes", e)
-    router = router or Router(usd_inr=settings.usd_inr, breaker_backend=probe_backend)
+    router = router or Router(usd_inr=settings.usd_inr)
     limiter = limiter if limiter is not None else make_limiter(settings)
     executor = executor if executor is not None else Executor(router, settings)
-    # Phase 9: pgvector-persisted semantic cache (write-through on store,
-    # hydrated at startup in lifespan). Falls back to in-memory only.
-    cache_persistence = None
-    if cache is None and settings.database_url:
-        try:
-            from .pgstore import PostgresCachePersistence
-            cache_persistence = PostgresCachePersistence(settings.database_url)
-            cache_persistence.ensure_schema()
-            log.info("semantic cache persistence: Postgres (pgvector=%s)",
-                     getattr(cache_persistence, "_has_vector", False))
-        except Exception as e:  # noqa: BLE001 — boot must not depend on PG
-            log.warning("cache persistence unavailable (%s) — in-memory cache", e)
-            cache_persistence = None
     cache = cache or SemanticCache(
         make_embedder(settings),
         default_ttl_s=settings.cache_default_ttl_s,
         default_threshold=settings.cache_default_threshold,
-        max_embed_inflight=settings.cache_max_embed_inflight,
-        persistence=cache_persistence)
+        max_embed_inflight=settings.cache_max_embed_inflight)
 
     # -- stores: Postgres when DATABASE_URL set, memory otherwise ----------
     pg_team_store = None
@@ -374,48 +348,10 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         finally:
             await client.aclose()
 
-    async def _breaker_sync_loop():
-        """Phase 9: import peer OPEN/hard-disable state every 0.5s and
-        re-publish ours — trips propagate cluster-wide in <0.5s instead of
-        the publisher's 10s. Probe claims (exactly-one) live in Redis via
-        RedisProbeBackend; this loop only syncs breaker state."""
-        import redis.asyncio as aioredis
-        client = aioredis.from_url(settings.redis_url, decode_responses=True)
-        try:
-            while True:
-                try:
-                    shared = await read_shared_breakers(client)
-                    if shared:
-                        router.breakers.apply_shared(shared)
-                    await publish_breakers(client, router.breakers.snapshots())
-                except Exception as e:  # noqa: BLE001 — sync must never kill the app
-                    log.debug("breaker sync failed: %s", e)
-                await asyncio.sleep(0.5)
-        except asyncio.CancelledError:
-            raise
-        finally:
-            await client.aclose()
-
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         await pipeline.start()
-        # Phase 9 boot sequence: hydrate the semantic cache from Postgres,
-        # then rebuild any budget counters Redis lost from the ledger.
-        if getattr(cache, "persistence", None) is not None:
-            try:
-                loaded = await cache.load_persisted()
-                if loaded:
-                    log.info("semantic cache: hydrated %s entries from Postgres", loaded)
-            except Exception as e:  # noqa: BLE001 — cache must not block boot
-                log.warning("cache hydration skipped: %s", e)
-        try:
-            _rep = await rebuild_budgets_from_ledger(trace_store, limiter)
-            if _rep.get("seeded"):
-                log.info("ledger rebuild seeded budgets: %s", _rep["seeded"])
-        except Exception as e:  # noqa: BLE001 — rebuild is best-effort at boot
-            log.warning("ledger rebuild at boot skipped: %s", e)
         breaker_pub = asyncio.create_task(_breaker_publisher()) if settings.redis_url else None
-        breaker_sync = asyncio.create_task(_breaker_sync_loop()) if settings.redis_url else None
         if pg_team_store is not None:
             await pg_team_store.start_polling(settings.config_poll_s)
         if hasattr(prompt_registry, "start_polling"):
@@ -424,8 +360,6 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         task = asyncio.create_task(_reprobe_loop()) if any(p.name != "mock" for p in providers) else None
         yield
         warm.cancel()
-        if breaker_sync is not None:
-            breaker_sync.cancel()
         if breaker_pub is not None:
             breaker_pub.cancel()
         if task:
@@ -544,9 +478,6 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                 "providers": [p.name for p in providers],
                 "eval_hooks": settings.eval_hooks_enabled,
                 "viewer_enabled": bool(settings.viewer_token),
-                "cache_persistence": getattr(cache, "persistence", None) is not None,
-                "breaker_authority": "redis" if settings.redis_url else "local",
-                "ledger_before_call": True,
                 "limiter": type(limiter).__name__,
                 "store": type(store).__name__,
                 "embedder": getattr(cache.embedder, "name", "unknown")}
@@ -986,12 +917,8 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                         await _rc.aclose()
             except Exception:  # noqa: BLE001
                 shared_breakers = {}
-        try:
-            ledger = await trace_store.ledger_summary()
-        except Exception:  # noqa: BLE001 — console must not 500 on ledger shape
-            ledger = {}
         return {"generated_at": time.time(), "window_s": window_s,
-                "teams": teams, "metrics": metrics, "traces": traces, "ledger": ledger,
+                "teams": teams, "metrics": metrics, "traces": traces,
                 "prompts": prompts, "shadow": shadow,
                 "providers": [p.name for p in providers],
                 "models": [mi.id for p in providers for mi in p.models],
@@ -1044,28 +971,6 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
         if not traces:
             return error_response(404, "trace_not_found", f"trace not found: {request_id}")
         return {"trace": traces[0]}
-
-    @app.get("/admin/ledger")
-    async def admin_ledger(request: Request):
-        guard = _admin_guard(request)
-        if guard:
-            return guard
-        try:
-            pending_limit = min(int(request.query_params.get("pending_limit", "50")), 500)
-        except ValueError:
-            return error_response(400, "invalid_request", "pending_limit must be an integer")
-        summary = await trace_store.ledger_summary(
-            team_id=request.query_params.get("team_id"),
-            pending_limit=max(1, pending_limit))
-        return {"ledger": summary}
-
-    @app.post("/admin/ledger/rebuild")
-    async def admin_ledger_rebuild(request: Request):
-        guard = _admin_guard(request)
-        if guard:
-            return guard
-        report = await rebuild_budgets_from_ledger(trace_store, limiter)
-        return {"rebuild": report}
 
     @app.get("/admin/shadow")
     async def admin_shadow_report(request: Request):
@@ -1364,19 +1269,6 @@ def create_app(settings: Settings | None = None, store: Store | None = None,
                 return JSONResponse(status_code=200, content=cached, headers=hdrs)
 
         overhead_of = lambda: int((time.perf_counter() - started) * 1000)  # noqa: E731
-
-        # Ledger-before-call (Phase 9): persist a *pending* row carrying the
-        # reserved worst-case estimate BEFORE any provider call, so spend is
-        # never unknown even if this process dies mid-flight. The final
-        # emit_trace upserts the same request_id to "settled" with actuals
-        # (Memory upsert / Postgres ON CONFLICT). Skipped shapes never get
-        # here: cache hits settle at 0 above; blocked/invalid/budget-denied
-        # requests return before admission with settled rows only.
-        emit_trace(**trace_base(
-            provider=None, model=None, cache_status=cache_status, status=0,
-            error_code="pending", overhead_ms=overhead_of(),
-            prompt_tokens=tokens_in, completion_tokens=0, total_tokens=tokens_in,
-            ledger_status="pending", reserved_cost_micro_inr=int(est_micro)))
 
         # ---------------- streaming --------------------------------------
         if is_stream:

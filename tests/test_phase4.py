@@ -1,5 +1,4 @@
 """Phase 4: admin control plane, prompt registry + promotion, eval runner."""
-import os
 import asyncio
 import copy
 import time
@@ -274,8 +273,7 @@ def test_seeded_defaults_present():
 
 
 # -------------------------------------------------------------------- Postgres
-PG_DSN = os.environ.get("TOMATO_TEST_PG_DSN",
-                      "host=/tmp port=5433 user=postgres dbname=postgres")
+PG_DSN = "host=/tmp port=5433 user=postgres dbname=postgres"
 
 
 def _pg_available() -> bool:

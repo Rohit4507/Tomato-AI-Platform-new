@@ -85,13 +85,10 @@ class RetryBudget:
 
 
 class Router:
-    def __init__(self, usd_inr: float = 85.0, breaker_clock=time.monotonic,
-                 breaker_backend=None):
+    def __init__(self, usd_inr: float = 85.0, breaker_clock=time.monotonic):
         self.usd_inr = usd_inr
         self.health: dict[tuple[str, str], DeployHealth] = {}
-        # breaker_backend (Phase 9): optional Redis probe-claim backend
-        # making open/probe decisions cluster-authoritative; None = local.
-        self.breakers = BreakerSet(clock=breaker_clock, backend=breaker_backend)
+        self.breakers = BreakerSet(clock=breaker_clock)
         self.retry_budgets: dict[str, RetryBudget] = {}
 
     def deploy_health(self, provider: Provider, model: ModelInfo) -> DeployHealth:
